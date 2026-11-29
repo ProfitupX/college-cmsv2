@@ -3,6 +3,8 @@ import db from '../db.js';
 import { verifyAuthToken } from './auth.js';
 import {
   canonicalizeDepartment,
+  resolveActingStaff,
+  getActiveDepartmentHod,
   getAuthoritativeSubjectDepartment,
   isClassAuthorizedForHod
 } from './marks.js';
@@ -74,7 +76,7 @@ function isFacultyClassCoordinator(targetClass, staff) {
 // ─────────────────────────────────────────────────────────────
 // Mandatory Authentication Middleware for all /api/students routes
 // ─────────────────────────────────────────────────────────────
-router.use((req, res, next) => {
+router.use(async (req, res, next) => {
   const authHeader = req.headers['authorization'];
   if (!authHeader || typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({
@@ -90,12 +92,29 @@ router.use((req, res, next) => {
     });
   }
 
-  // Canonicalize legacy token IDs (e.g. S_CHITRA -> FAC002) for backwards-compatibility
-  if (verified.id === 'S_CHITRA') {
-    verified.id = 'FAC002';
+  // Enforce server-side staff lookup and password-fingerprint (pwf) validation
+  let staff;
+  try {
+    staff = await resolveActingStaff(db, verified.id, verified.pwf);
+  } catch (authErr) {
+    return res.status(authErr.status || 401).json({
+      error: authErr.message || 'Authentication required: Token fingerprint invalid.'
+    });
+  }
+  if (!staff) {
+    return res.status(403).json({
+      error: 'Unauthorized: User not found in staff registry.'
+    });
   }
 
-  req.authUser = verified;
+  req.actingStaff = staff;
+  req.authUser = {
+    ...verified,
+    id: staff.id,
+    role: staff.role,
+    department: staff.department,
+    name: staff.name
+  };
   next();
 });
 
@@ -138,7 +157,7 @@ router.get('/', async (req, res) => {
 
     // 3. Target Class Existence Check for HOD and Faculty/Staff
     const [classRows] = await db.execute(
-      'SELECT id, name, department, class_coordinator, asst_coordinator FROM classes WHERE id = ? LIMIT 1',
+      'SELECT id, name, department, year_label, class_coordinator, asst_coordinator FROM classes WHERE id = ? LIMIT 1',
       [cleanClassId]
     );
     if (classRows.length === 0) {
@@ -148,17 +167,20 @@ router.get('/', async (req, res) => {
     }
     const targetClass = classRows[0];
 
-    // 4. Department HOD Authorization
-    if (userRole === 'hod') {
-      let isAuthorized = false;
+    // Resolve staff record and authoritative active HOD appointment
+    const [staffRows] = await db.execute(
+      'SELECT id, name, short_name, class_role, department FROM staffs WHERE id = ? LIMIT 1',
+      [authUser.id]
+    );
+    const staffRecord = staffRows[0] || null;
+    const hodDept = staffRecord?.department || '';
+    const hodCanonical = canonicalizeDepartment(hodDept);
+    const activeDeptHod = hodCanonical ? await getActiveDepartmentHod(db, hodCanonical) : null;
+    const isAppointedHod = Boolean(staffRecord && activeDeptHod && String(staffRecord.id) === String(activeDeptHod.id));
 
-      const [staffRows] = await db.execute(
-        'SELECT id, name, short_name, class_role, department FROM staffs WHERE id = ? LIMIT 1',
-        [authUser.id]
-      );
-      const staffRecord = staffRows[0] || {};
-      const hodDept = staffRecord.department;
-      const hodCanonical = canonicalizeDepartment(hodDept);
+    // 4. Department HOD Authorization (Appointment-based; terminated HODs fall through to faculty scope)
+    if (isAppointedHod) {
+      let isAuthorized = false;
       const isCoordinator = isFacultyClassCoordinator(targetClass, staffRecord);
 
       if (subjectId) {
@@ -255,18 +277,13 @@ router.get('/', async (req, res) => {
       return res.json(rows);
     }
 
-    // 5. Faculty, Staff, and Class Coordinator Scoped Authorization
-    if (userRole === 'faculty' || userRole === 'staff' || userRole === 'class_coordinator') {
-      const [staffRows] = await db.execute(
-        'SELECT id, name, short_name, class_role, department FROM staffs WHERE id = ? LIMIT 1',
-        [authUser.id]
-      );
-      if (staffRows.length === 0) {
+    // 5. Faculty, Staff, Class Coordinator, and Terminated/Non-Appointed HOD Scoped Authorization
+    if (userRole === 'faculty' || userRole === 'staff' || userRole === 'class_coordinator' || userRole === 'hod') {
+      if (!staffRecord) {
         return res.status(403).json({
           error: 'Access denied: Staff member not found in staff registry.'
         });
       }
-      const staffRecord = staffRows[0];
       const isCoordinator = isFacultyClassCoordinator(targetClass, staffRecord);
 
       if (subjectId) {
