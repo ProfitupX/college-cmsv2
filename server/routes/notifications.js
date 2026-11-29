@@ -94,7 +94,7 @@ router.get('/:role/:userId', async (req, res) => {
       isAppointedHod = Boolean(activeHod && canonicalCallerId === String(activeHod.id));
       isVerifiedCoordinator = await resolveIsClassCoordinator(staff, callerRole);
 
-      if (requestedRole === 'hod' && !isAppointedHod && callerRole !== 'hod') {
+      if (requestedRole === 'hod' && !isAppointedHod) {
         return res.status(403).json({ error: 'Forbidden: You are not authorized to impersonate HOD.' });
       }
       if (requestedRole === 'class_coordinator' && !isVerifiedCoordinator) {
