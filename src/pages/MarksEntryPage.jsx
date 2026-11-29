@@ -453,8 +453,9 @@ export default function MarksEntryPage() {
     isPGClass(effectiveClassId) ||
     isPGSubject(selectedSubject, selectedClass)
   );
-  const dynamicCiaMax = 95;
-  const isPureLab = Boolean(selectedSubject && (
+  const pgConfig = isPG ? getPGComponentPresets(selectedSubject?.type) : null;
+  const dynamicCiaMax = isPG ? (pgConfig?.ciaMax || 40) : 95;
+  const isPureLab = !isPG && Boolean(selectedSubject && (
     selectedSubject.type === 'Practical' ||
     selectedSubject.type === 'Laboratory' ||
     selectedSubject.type === 'Lab' ||
@@ -1227,13 +1228,16 @@ export default function MarksEntryPage() {
   const subDeptNorm = normDept(selectedSubject?.department) || classDeptNorm || inferDeptFromCode(selectedSubject?.code);
   const isClassAuthorized = Boolean(userDeptNorm && classDeptNorm && userDeptNorm === classDeptNorm);
   const isSubjectDeptHod = user?.role === 'hod' && (Boolean(userDeptNorm && subDeptNorm && userDeptNorm === subDeptNorm) || isClassAuthorized);
-  const isAssignedTeachingHod = user?.role === 'hod' && userDeptNorm === 'sh' &&
-    String(user?.id || '') === 'FAC002' &&
-    selectedSubject?.code === 'MA25C08' &&
-    selectedSubject?.id === 'SUB001' &&
-    String(effectiveClassId) === 'CL001' &&
-    String(selectedSubject?.faculty_id || '') === 'FAC002';
-  const canDirectlyUnlock = Boolean(user?.role === 'admin' || user?.role === 'principal' || user?.role === 'vice_principal' || isSubjectDeptHod || isAssignedTeachingHod);
+
+  // Server-authoritative fail-closed direct unlock authorization:
+  // Direct unlock strictly requires currentSession?.can_unlock === true from GET /sessions/:id.
+  // Missing, undefined, null, or false values strictly deny direct unlock.
+  const canDirectlyUnlock = Boolean(
+    user?.role === 'admin' ||
+    user?.role === 'principal' ||
+    user?.role === 'vice_principal' ||
+    currentSession?.can_unlock === true
+  );
   const step = !selectedSubject ? 1 : (assessmentComponents.length > 0 ? 3 : 2);
   const isPrincipal = user?.role === 'principal' || user?.role === 'vice_principal';
   const isLocked = isPrincipal || ((sessionStatus === 'locked' || sessionStatus === 'unlock_requested') && !canDirectlyUnlock);
