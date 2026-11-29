@@ -284,10 +284,29 @@ async function runTestSuite() {
       return [found];
     }
 
-    // SELECT staffs
+    // SELECT admin password check (isValidAdminFingerprintAsync)
+    if (s.includes('SELECT password FROM staffs WHERE id = ? OR LOWER(email) = ?')) {
+      return [[{ password: 'test_password' }]];
+    }
+
+    // SELECT staffs by id
     if (s.includes('FROM staffs WHERE id = ?')) {
       const staffId = params[0];
-      const found = fixtures.staffs.filter(st => st.id === staffId);
+      const found = fixtures.staffs
+        .filter(st => st.id === staffId)
+        .map(st => ({ ...st, password: st.password || 'test_password' }));
+      return [found];
+    }
+
+    // Legacy getDepartmentHod fallback on staffs
+    if (s.includes('FROM staffs') && s.includes("role = 'hod'")) {
+      const found = fixtures.staffs.filter(st =>
+        st.role === 'hod' &&
+        params.some(p => {
+          const clean = String(p || '').replace(/%/g, '').toLowerCase();
+          return clean && String(st.department || '').toLowerCase().includes(clean);
+        })
+      );
       return [found];
     }
 

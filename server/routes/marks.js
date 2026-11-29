@@ -2,6 +2,9 @@ import express from 'express';
 import db from '../db.js';
 import { verifyAuthToken, computePasswordFingerprint, isValidAdminFingerprint, isValidAdminFingerprintAsync } from './auth.js';
 import { resolveAuthoritativeRegulation, resolveRegulationDetails } from '../../src/utils/regulationResolver.js';
+import { canonicalizePersonName, isStaffClassIncharge } from '../utils/coordinatorMatch.js';
+
+export { canonicalizePersonName, isStaffClassIncharge };
 
 const router = express.Router();
 
@@ -724,54 +727,7 @@ export function isClassAuthorizedForHod(cls, hodDept) {
  * 2. Removing leading honorific titles (Mr, Mrs, Ms, Dr, Prof).
  * 3. Normalizing case, and stripping non-alphanumeric punctuation and spaces.
  */
-export function canonicalizePersonName(rawName) {
-  if (!rawName || typeof rawName !== 'string') return '';
-  let trimmed = rawName.trim();
-  if (!trimmed) return '';
-
-  trimmed = trimmed.replace(/(?:,\s*|\s+)(?:tf\/eng|ap\/phy|tf\/maths|ap\/tamil|ap\/chem)$/i, '').trim();
-  if (!trimmed) return '';
-
-  return trimmed
-    .toLowerCase()
-    .replace(/^(dr|mrs|mr|ms|prof)\.?\s*/i, '')
-    .replace(/[^a-z0-9]/g, '');
-}
-
-/**
- * Checks if a faculty staff member is the verified coordinator or assistant coordinator
- * of the target class using classes.class_coordinator and classes.asst_coordinator.
- * Enforces strict authorization: exact Staff ID matching is preferred, or exact
- * title-stripped full name matching. Short-name, initials, and ambiguous matches are denied.
- */
-export function isStaffClassIncharge(targetClass, staff) {
-  if (!targetClass || !staff) return false;
-
-  const staffId = (staff.id !== undefined && staff.id !== null) ? String(staff.id).trim().toLowerCase() : '';
-  const staffNameCanonical = canonicalizePersonName(staff.name);
-
-  const checkMatch = (rawCoord) => {
-    if (!rawCoord || typeof rawCoord !== 'string') return false;
-    const cleanCoord = rawCoord.trim();
-    if (!cleanCoord) return false;
-
-    // 1. Prefer Exact Staff ID match
-    if (staffId && cleanCoord.toLowerCase() === staffId) return true;
-
-    const coordCanonical = canonicalizePersonName(cleanCoord);
-    // Deny short, partial, or ambiguous strings (require minimum 4 characters)
-    if (!coordCanonical || !staffNameCanonical || coordCanonical.length < 4 || staffNameCanonical.length < 4) {
-      return false;
-    }
-
-    // 2. Exact Title-Stripped and Designation-Stripped Full Name Match
-    if (coordCanonical === staffNameCanonical) return true;
-
-    return false;
-  };
-
-  return checkMatch(targetClass.class_coordinator) || checkMatch(targetClass.asst_coordinator);
-}
+// canonicalizePersonName and isStaffClassIncharge are defined in ../utils/coordinatorMatch.js and re-exported above.
 
 // ─────────────────────────────────────────────────────────────
 // Database Schema Capabilities & Dynamic Fallback Helper

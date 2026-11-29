@@ -3,6 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const srcDir = path.resolve(__dirname, '..', 'src');
 const serverDir = path.resolve(__dirname, '..', 'server');
@@ -118,17 +119,13 @@ for (const filePath of srcFiles) {
 console.log('🔍 [3/3] Checking server route syntax & database schema compatibility...');
 const serverFiles = getAllFiles(serverDir, ['.js']);
 for (const filePath of serverFiles) {
-  const content = fs.readFileSync(filePath, 'utf8');
   const relPath = path.relative(path.resolve(__dirname, '..'), filePath);
   try {
-    // Quick syntax test by parsing in node if possible
-    new Function(content);
+    execFileSync(process.execPath, ['--check', filePath], { stdio: 'pipe' });
   } catch (err) {
-    // Top-level await or module syntax might throw if not wrapped in async, only report if outright syntax error
-    if (err.name === 'SyntaxError' && !err.message.includes('await') && !err.message.includes('import')) {
-      console.error(`❌ [SERVER SYNTAX ERROR] File: ${relPath}: ${err.message}`);
-      errorsFound++;
-    }
+    const stderr = err.stderr ? err.stderr.toString().trim() : err.message;
+    console.error(`❌ [SERVER SYNTAX ERROR] File: ${relPath}: ${stderr}`);
+    errorsFound++;
   }
 }
 
