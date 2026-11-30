@@ -17,6 +17,24 @@ router.use((req, _res, next) => {
   next();
 });
 
+// Authoritative DB-metadata check for First Year (I Year) UG classes.
+// Fails closed if year_label is missing/unexpected, PG, or contradicts semester.
+function isFirstYearClass(cls) {
+  if (!cls || isPGClassEntity(cls)) return false;
+
+  const yearLabel = String(cls.year_label || '').trim().toUpperCase();
+  if (yearLabel !== 'I') return false;
+
+  if (cls.semester !== null && cls.semester !== undefined && String(cls.semester).trim() !== '') {
+    const sem = Number(cls.semester);
+    if (!Number.isInteger(sem) || (sem !== 1 && sem !== 2)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 // Server-side authentication context resolver
 // Derives identity from server middleware context or verified HMAC-SHA256 Bearer token
 export function getAuthenticatedUser(req) {
@@ -971,16 +989,19 @@ router.post('/submit', async (req, res) => {
       effectiveStaffId = isAssignedFaculty ? actingStaff.id : (subObj.faculty_id || actingStaff.id);
     } else if (userRole === 'class_coordinator' || isStaffClassIncharge(targetClass, actingStaff)) {
       const isCoordinator = isStaffClassIncharge(targetClass, actingStaff);
-      if (!isCoordinator) {
+      const isAssignedFaculty = String(subObj.faculty_id || '') === String(actingStaff.id);
+      const isFirstYearAssignedFaculty = isAssignedFaculty && isFirstYearClass(targetClass);
+
+      if (!isCoordinator && !isFirstYearAssignedFaculty) {
         await conn.rollback();
         return res.status(403).json({ error: 'Access denied: You are not the assigned Class Incharge for this class.' });
       }
-      if (staffId && String(staffId).trim() !== String(actingStaff.id).trim() && String(staffId).trim() !== String(subObj.faculty_id || '').trim()) {
+      if (staffId && String(staffId).trim() !== String(actingStaff.id).trim() && (!isCoordinator || String(staffId).trim() !== String(subObj.faculty_id || '').trim())) {
         await conn.rollback();
         return res.status(403).json({ error: 'Unauthorized: Cannot submit marks on behalf of another faculty member.' });
       }
-      // Class Incharge is authorized to Save Draft and Freeze Marks for their assigned class
-      effectiveStaffId = subObj.faculty_id || actingStaff.id;
+      // Preserve actual assigned faculty as session owner when Class Incharge enters marks on their behalf
+      effectiveStaffId = isAssignedFaculty ? actingStaff.id : (subObj.faculty_id || actingStaff.id);
     } else {
       await conn.rollback();
       return res.status(403).json({ error: 'Access denied: Your role does not have mark-entry permissions.' });
