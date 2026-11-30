@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { resolveAttendanceMark } from '../utils/attendanceCalculator.js';
+import { resolveAttendanceMark, calculateAttendanceMark } from '../utils/attendanceCalculator.js';
 import { calculateSubjectAnalysis } from '../utils/subjectAnalysisCalculator.js';
 import { getHourSplits } from './pdfReportGenerator.js';
 import { isPGClass, isPGSubject, getPGComponentPresets } from '../utils/pgRegulation2025.js';
@@ -779,11 +779,7 @@ export const exportLaboratoryMarksExcel = async ({
       ];
     } else {
       const pct = prescribedLabHours > 0 ? (cleanHours / prescribedLabHours) * 100 : 0;
-      let attMark = 0;
-      if (pct >= 95) attMark = 5;
-      else if (pct >= 90) attMark = 3;
-      else if (pct >= 85) attMark = 2;
-      else if (pct >= 80) attMark = 1;
+      const attMark = calculateAttendanceMark(pct);
 
       const totalMark = isAbsent ? 'AB' : Math.min(100, Math.round(numMark) + attMark);
       const isPass = !isAbsent && totalMark >= 50;
@@ -1806,14 +1802,9 @@ export const exportConsolidatedMarksExcel = async ({
                 attMark = parseFloat(attRec.attendance_mark) || 0;
               } else {
                 const attendedHours = parseFloat(attRec.hours_attended) || 0;
-                const totalHours = parseFloat(sess.total_hours) || 30;
-                const pct = totalHours > 0 ? (attendedHours / totalHours) * 100 : 0;
-                if (pct >= 95) attMark = 5;
-                else if (pct >= 90) attMark = 4;
-                else if (pct >= 85) attMark = 3;
-                else if (pct >= 80) attMark = 2;
-                else if (pct >= 75) attMark = 1;
-                else attMark = 0;
+                const totalHours = parseFloat(sess.total_hours) || 0;
+                const pct = totalHours > 0 ? Math.min(100, (attendedHours / totalHours) * 100) : 0;
+                attMark = calculateAttendanceMark(pct);
               }
             }
             score = Math.min(100, convertedTotal + attMark);

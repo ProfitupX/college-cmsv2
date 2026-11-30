@@ -170,6 +170,32 @@ function getAttendanceMark(pct) {
   return 0;
 }
 
+function parseOptionalNonNegativeInt(val, fallback) {
+  if (val !== undefined && val !== null && val !== '') {
+    const parsed = parseInt(val, 10);
+    if (!Number.isNaN(parsed)) return Math.max(0, parsed);
+  }
+  return fallback;
+}
+
+function resolveSubmittedAttendanceHours(entry) {
+  if (!entry || typeof entry !== 'object') return 0;
+  return parseOptionalNonNegativeInt(
+    entry.actualTakenHours,
+    parseOptionalNonNegativeInt(entry.hoursAttended, 0)
+  );
+}
+
+function computeAuthoritativeAttendanceMark(rawHours, prescribedHours) {
+  const total = Number(prescribedHours);
+  if (!Number.isFinite(total) || total <= 0) return 0;
+  const raw = Number(rawHours);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  const capped = Math.min(total, raw);
+  const pct = Math.min(100, Math.round((capped / total) * 100));
+  return getAttendanceMark(pct);
+}
+
 // ─────────────────────────────────────────────────────────────
 // Authoritative Department Definitions and Resolution
 // RULE: The Subject's Department HOD ALWAYS has authority over freeze, unfreeze, and unlock approvals!
@@ -966,18 +992,18 @@ router.post('/submit', async (req, res) => {
       (subObj.name && subObj.name.toLowerCase().includes('laboratory') && !['Lab-cum-Theory', 'Theory-cum-Lab', 'Lab cum Theory', 'Theory cum Lab'].includes(subObj.type))
     );
 
-    const effInt1Hours = parseInt(req.body.int1Hours ?? subObj.int1_hours ?? 30, 10) || 30;
-    const effInt2Hours = parseInt(req.body.int2Hours ?? subObj.int2_hours ?? 30, 10) || 30;
-    const effLabHours = parseInt(req.body.labHours ?? subObj.lab_hours ?? 0, 10) || 0;
+    const effInt1Hours = parseOptionalNonNegativeInt(req.body.int1Hours, parseOptionalNonNegativeInt(subObj.int1_hours, 30));
+    const effInt2Hours = parseOptionalNonNegativeInt(req.body.int2Hours, parseOptionalNonNegativeInt(subObj.int2_hours, 30));
+    const effLabHours  = parseOptionalNonNegativeInt(req.body.labHours, parseOptionalNonNegativeInt(subObj.lab_hours, 0));
 
-    let sessionTotalHours = parseInt(totalHours, 10) || 0;
+    let sessionTotalHours = parseOptionalNonNegativeInt(totalHours, 0);
     if (sessionLabel === 'internal1') {
       sessionTotalHours = effInt1Hours;
     } else if (sessionLabel === 'internal2') {
       sessionTotalHours = effInt2Hours;
     } else if (isPureLabSubmission) {
       sessionTotalHours = effLabHours || (sessionTotalHours > 0 ? sessionTotalHours : subObj.total_hours || 60);
-    } else if (!sessionTotalHours) {
+    } else if (totalHours === undefined || totalHours === null || totalHours === '') {
       sessionTotalHours = 30;
     }
 
@@ -1061,15 +1087,7 @@ router.post('/submit', async (req, res) => {
     const studentIds = [...new Set([...safeMarks.map((m) => m.studentId), ...safeAttendance.map((a) => a.studentId)])];
     const studentCount = studentIds.length;
 
-    // Anna Univ 25th Regulation attendance rule:
-    // 95–100% → 5 marks, 90–95% → 3 marks, 85–90% → 2 marks, 80–85% → 1 mark, <80% → 0 marks
-    const getAttendanceMark = (pct) => {
-      if (pct >= 95) return 5;
-      if (pct >= 90) return 3;
-      if (pct >= 85) return 2;
-      if (pct >= 80) return 1;
-      return 0; // Below 80% is 0 mark
-    };
+    // Uses top-level getAttendanceMark(pct) (rounds pct before >=95/90/85/80 thresholds)
 
     // Group marks by student to compute converted total per student
     const studentTotals = {};
@@ -1087,40 +1105,31 @@ router.post('/submit', async (req, res) => {
     }
 
     if (attendance && Array.isArray(attendance)) {
-      const tHours = parseInt(totalHours, 10) || 0;
+      const normalizedSessLabel = String(sessionLabel || '').toLowerCase().trim();
+      const isIASession = normalizedSessLabel === 'internal1' || normalizedSessLabel === 'internal2';
 
-      // Find max actual hours entered across the class
+      // Find max actual hours entered across the class (used only for non-IA / legacy fallback)
       let maxActualHours = 0;
-      for (const a of attendance) {
-        const raw = parseInt(a.actualTakenHours !== undefined && a.actualTakenHours !== '' ? a.actualTakenHours : (a.hoursAttended || 0), 10) || 0;
-        if (raw > maxActualHours) maxActualHours = raw;
+      if (!isIASession) {
+        for (const a of attendance) {
+          const raw = resolveSubmittedAttendanceHours(a);
+          if (raw > maxActualHours) maxActualHours = raw;
+        }
       }
 
       for (const a of attendance) {
         if (!studentTotals[a.studentId]) studentTotals[a.studentId] = 0;
-        const rawHours = parseInt(a.actualTakenHours !== undefined && a.actualTakenHours !== '' ? a.actualTakenHours : (a.hoursAttended || 0), 10) || 0;
-        const labHrs = parseInt(a.labAttendance, 10) || 0;
+        const rawHours = resolveSubmittedAttendanceHours(a);
         let attMark = 0;
 
-        if (a.attendanceMark !== undefined && a.attendanceMark !== null && !isNaN(parseFloat(a.attendanceMark))) {
+        if (isIASession && !isPureLabSubmission) {
+          // Authoritative IA1/IA2 calculation using sessionTotalHours (client attendanceMark cannot override)
+          attMark = computeAuthoritativeAttendanceMark(rawHours, sessionTotalHours);
+        } else if (a.attendanceMark !== undefined && a.attendanceMark !== null && !isNaN(parseFloat(a.attendanceMark))) {
           attMark = parseFloat(a.attendanceMark);
-        } else if (sessionLabel === 'internal2') {
-          const i1Attd = parseInt(a.int1AttendanceHours, 10) || 0;
-          const cumAttd = i1Attd + rawHours + labHrs;
-          const i1Max = parseInt(req.body.int1Hours, 10) || Math.ceil(tHours / 2) || 0;
-          const i2Max = parseInt(req.body.int2Hours, 10) || Math.floor(tHours / 2) || 0;
-          const lMax = parseInt(req.body.labHours, 10) || 0;
-          const cumPrescribedMax = (i1Max + i2Max + lMax) || tHours || 0;
-          const cumConductedBase = Math.max(cumPrescribedMax, maxActualHours > 0 ? maxActualHours + i1Max + lMax : cumPrescribedMax);
-
-          const pct = cumConductedBase > 0 ? (cumAttd / cumConductedBase) * 100 : 0;
-          attMark = getAttendanceMark(pct);
         } else {
-          // If actual attended hours (e.g. 45) exceeds total prescribed hours (e.g. 30),
-          // convert proportionally based on the conducted hours
-          const conductedBase = Math.max(tHours, maxActualHours);
-          const pct = conductedBase > 0 ? (rawHours / conductedBase) * 100 : 0;
-          attMark = getAttendanceMark(pct);
+          const conductedBase = Math.max(sessionTotalHours, maxActualHours);
+          attMark = computeAuthoritativeAttendanceMark(rawHours, conductedBase);
         }
         // Continuous assessment includes attendance marks (up to 5m) for all 2025 courses (UG & PG)
         studentTotals[a.studentId] += attMark;
@@ -1356,45 +1365,22 @@ router.post('/submit', async (req, res) => {
 
     // 5. Insert Attendance & Internal Exam
     if (attendance && Array.isArray(attendance)) {
-      const tHours = parseInt(totalHours, 10) || 30;
+      const normalizedSessLabel = String(sessionLabel || '').toLowerCase().trim();
+      const isIASession = normalizedSessLabel === 'internal1' || normalizedSessLabel === 'internal2';
 
       for (const a of attendance) {
-        const rawHours = parseInt(a.hoursAttended !== undefined && a.hoursAttended !== '' ? a.hoursAttended : (a.actualTakenHours || 0), 10) || 0;
+        const savedHours = resolveSubmittedAttendanceHours(a);
         const labHrs = parseInt(a.labAttendance, 10) || 0;
         let attMark = 0;
-        const savedHours = Math.max(0, rawHours);
 
-        if (sessionLabel === 'internal2') {
-          const i1Attd = parseInt(a.int1AttendanceHours, 10) || 0;
-          const i1Max = parseInt(req.body.int1Hours, 10) || 30;
-          const i2Max = parseInt(req.body.int2Hours, 10) || 30;
-          const lMax = parseInt(req.body.labHours, 10) || 0;
-
-          if (i1Attd > 0) {
-            const cumPrescribedMax = (i1Max + i2Max) || tHours || 60;
-            const cappedI2 = Math.min(i2Max, Math.max(0, rawHours));
-            const cumAttd = Math.min(cumPrescribedMax, Math.min(i1Max, i1Attd) + cappedI2);
-
-            const pct = cumPrescribedMax > 0 ? Math.min(100, Math.round((cumAttd / cumPrescribedMax) * 100)) : 0;
-            attMark = getAttendanceMark(pct);
-          } else {
-            // When Internal 1 is not recorded / 0, calculate against Internal 2's prescribed hours
-            const activeMax = i2Max || tHours || 30;
-            const cappedI2 = Math.min(activeMax, Math.max(0, rawHours));
-            const pct = activeMax > 0 ? Math.min(100, Math.round((cappedI2 / activeMax) * 100)) : 0;
-            attMark = getAttendanceMark(pct);
-          }
+        if (isIASession && !isPureLabSubmission) {
+          // Authoritative independent IA1/IA2 calculation using sessionTotalHours (client cannot override)
+          attMark = computeAuthoritativeAttendanceMark(savedHours, sessionTotalHours);
         } else {
-          // Internal 1: Calculate attendance mark percentage
-          const prescribedHours = parseInt(req.body.int1Hours, 10) || tHours || 30;
-          const cappedHours = Math.min(prescribedHours, Math.max(0, rawHours));
-          const pct = prescribedHours > 0 ? Math.min(100, Math.round((cappedHours / prescribedHours) * 100)) : 0;
-          attMark = getAttendanceMark(pct);
-        }
-
-        // If client explicitly passed a calculated attendanceMark, use it as fallback
-        if (a.attendanceMark !== undefined && a.attendanceMark !== null && !isNaN(parseFloat(a.attendanceMark)) && parseFloat(a.attendanceMark) > 0) {
-          attMark = parseFloat(a.attendanceMark);
+          attMark = computeAuthoritativeAttendanceMark(savedHours, sessionTotalHours);
+          if (a.attendanceMark !== undefined && a.attendanceMark !== null && !isNaN(parseFloat(a.attendanceMark)) && parseFloat(a.attendanceMark) > 0) {
+            attMark = parseFloat(a.attendanceMark);
+          }
         }
 
         // Track attendance & exam audit deltas
@@ -1711,7 +1697,9 @@ router.get('/sessions/:id', async (req, res) => {
 
     // Session info
     const [sessions] = await db.execute(
-      `SELECT ms.*, sub.name AS subject, sub.code, cl.name AS class_name, cl.department AS class_dept,
+      `SELECT ms.*, sub.name AS subject, sub.code, sub.type AS subject_type,
+              sub.int1_hours AS sub_int1_hours, sub.int2_hours AS sub_int2_hours,
+              cl.name AS class_name, cl.department AS class_dept,
               st.name AS staff_name, st.designation AS staff_designation, st.department AS staff_department,
               sub.faculty_id AS sub_faculty_id
        FROM marks_sessions ms
@@ -1795,20 +1783,44 @@ router.get('/sessions/:id', async (req, res) => {
     const attendanceMarks = {};
     const internalExam = {};
     const labData = {};
+    const sessLabel = String(sessions[0]?.session_label || '').toLowerCase().trim();
+    const isIASession = sessLabel === 'internal1' || sessLabel === 'internal2';
+    const subType = String(sessions[0]?.subject_type || '');
+    const subNameLower = String(sessions[0]?.subject || '').toLowerCase();
+    const isPureLabSession = Boolean(
+      subType === 'Practical' ||
+      subType === 'Laboratory' ||
+      subType === 'Lab' ||
+      (subNameLower.includes('laboratory') && !['Lab-cum-Theory', 'Theory-cum-Lab', 'Lab cum Theory', 'Theory cum Lab'].includes(subType))
+    );
+
+    const rawSessTot = sessions[0]?.total_hours;
+    const hasSessTot = rawSessTot !== null && rawSessTot !== undefined && rawSessTot !== '' && !Number.isNaN(parseInt(rawSessTot, 10));
+    const subjectFallbackHours = sessLabel === 'internal2'
+      ? parseOptionalNonNegativeInt(sessions[0]?.sub_int2_hours, 30)
+      : parseOptionalNonNegativeInt(sessions[0]?.sub_int1_hours, 30);
+    // Preserve explicit 0 when stored on session; only fall back to subject hours when session.total_hours is NULL/missing
+    const iaDenominatorHours = hasSessTot
+      ? Math.max(0, parseInt(rawSessTot, 10))
+      : subjectFallbackHours;
+
     attendanceRows.forEach(r => {
       const rawHrs = r.actual_taken_hours !== null && r.actual_taken_hours !== undefined ? r.actual_taken_hours : r.hours_attended;
       attendance[r.student_id] = rawHrs;
-      const rawHrsNum = parseInt(rawHrs || 0, 10);
+      const rawHrsNum = Math.max(0, parseInt(rawHrs || 0, 10) || 0);
       const dbMark = (r.attendance_mark !== null && r.attendance_mark !== undefined) ? parseFloat(r.attendance_mark) : null;
-      if (dbMark !== null && dbMark > 0) {
+
+      if (isIASession && !isPureLabSession) {
+        // For IA1/IA2, recalculate from saved attendance hours & authoritative denominator (never trust stale positive DB mark)
+        attendanceMarks[r.student_id] = computeAuthoritativeAttendanceMark(rawHrsNum, iaDenominatorHours);
+      } else if (dbMark !== null && dbMark > 0) {
         attendanceMarks[r.student_id] = dbMark;
       } else if (rawHrsNum > 0) {
-        const isInt2 = String(sessions[0]?.session_label || '').toLowerCase().trim() === 'internal2';
-        const sInt2Max = parseInt(sessions[0]?.int2_hours, 10) || parseInt(sessions[0]?.total_hours, 10) || 30;
-        const sInt1Max = parseInt(sessions[0]?.int1_hours, 10) || parseInt(sessions[0]?.total_hours, 10) || 30;
+        const isInt2 = sessLabel === 'internal2';
+        const sInt2Max = parseOptionalNonNegativeInt(sessions[0]?.int2_hours ?? sessions[0]?.sub_int2_hours, hasSessTot ? Math.max(0, parseInt(rawSessTot, 10)) : 30);
+        const sInt1Max = parseOptionalNonNegativeInt(sessions[0]?.int1_hours ?? sessions[0]?.sub_int1_hours, hasSessTot ? Math.max(0, parseInt(rawSessTot, 10)) : 30);
         const sTargetMax = isInt2 ? sInt2Max : sInt1Max;
-        const pct = sTargetMax > 0 ? Math.min(100, Math.round((rawHrsNum / sTargetMax) * 100)) : 0;
-        attendanceMarks[r.student_id] = getAttendanceMark(pct);
+        attendanceMarks[r.student_id] = computeAuthoritativeAttendanceMark(rawHrsNum, sTargetMax);
       } else {
         attendanceMarks[r.student_id] = 0;
       }

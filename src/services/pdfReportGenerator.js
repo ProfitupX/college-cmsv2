@@ -1,7 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import logoImg from '../assets/nscetimg.jpeg';
-import { resolveAttendanceMark } from '../utils/attendanceCalculator';
+import { resolveAttendanceMark, calculateAttendanceMark } from '../utils/attendanceCalculator';
 import { isPGClass, isPGSubject, getPGComponentPresets } from '../utils/pgRegulation2025';
 import { resolveAuthoritativeRegulation } from '../utils/regulationResolver';
 import { calculateSubjectAnalysis } from '../utils/subjectAnalysisCalculator';
@@ -865,14 +865,9 @@ export const generateConsolidatedMarksPDF = async ({
                 attMark = parseFloat(att.attendance_mark) || 0;
               } else {
                 const attendedHours = parseFloat(att.hours_attended) || 0;
-                const totalHours = parseFloat(sess.total_hours) || 30;
-                const pct = totalHours > 0 ? (attendedHours / totalHours) * 100 : 0;
-                if (pct >= 95) attMark = 5;
-                else if (pct >= 90) attMark = 4;
-                else if (pct >= 85) attMark = 3;
-                else if (pct >= 80) attMark = 2;
-                else if (pct >= 75) attMark = 1;
-                else attMark = 0;
+                const totalHours = parseFloat(sess.total_hours) || 0;
+                const pct = totalHours > 0 ? Math.min(100, (attendedHours / totalHours) * 100) : 0;
+                attMark = calculateAttendanceMark(pct);
               }
             }
             rawScore = Math.min(100, convertedTotal + attMark);
@@ -2241,10 +2236,7 @@ export const generateOverallMarksAndAttendancePDF = async ({
         } else if (wHrs > 0 && pHrs > 0) {
           const effectiveP = Math.min(pHrs, wHrs);
           const pct = (effectiveP / wHrs) * 100;
-          if (pct >= 95) attMark = 5;
-          else if (pct >= 90) attMark = 3;
-          else if (pct >= 85) attMark = 2;
-          else if (pct >= 80) attMark = 1;
+          attMark = calculateAttendanceMark(pct);
         }
 
         const sessionComps = allComponents.filter(c => c.session_id === sess.id);
@@ -2681,11 +2673,7 @@ export const generateLaboratoryMarksOnlyPDF = async ({
 
     // Regulation 2025 (Autonomous - UG & PG): 95m lab assessment + 5m attendance = 100m total
     const pct = prescribedLabHours > 0 ? (cleanHours / prescribedLabHours) * 100 : 0;
-    let attMark = 0;
-    if (pct >= 95) attMark = 5;
-    else if (pct >= 90) attMark = 3;
-    else if (pct >= 85) attMark = 2;
-    else if (pct >= 80) attMark = 1;
+    const attMark = calculateAttendanceMark(pct);
 
     const totalMark = isAbsent ? 'AB' : Math.min(100, Math.round(numMark) + attMark);
     const result = isAbsent ? 'AB' : (totalMark >= 50 ? 'PASS' : 'FAIL');
