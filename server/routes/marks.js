@@ -2,6 +2,9 @@ import express from 'express';
 import db from '../db.js';
 import { verifyAuthToken, computePasswordFingerprint, isValidAdminFingerprint, isValidAdminFingerprintAsync } from './auth.js';
 import { resolveAuthoritativeRegulation, resolveRegulationDetails } from '../../src/utils/regulationResolver.js';
+import { canonicalizePersonName, isStaffClassIncharge } from '../utils/coordinatorMatch.js';
+
+export { canonicalizePersonName, isStaffClassIncharge };
 
 const router = express.Router();
 
@@ -483,6 +486,239 @@ export async function getDepartmentHod(database, canonicalDept) {
   return rows[0] || null;
 }
 
+const CANONICAL_TO_DEPT_CODE = {
+  'Information Technology': 'IT',
+  'Computer Science and Engineering': 'CSE',
+  'Artificial Intelligence and Data Science': 'AI&DS',
+  'Electrical and Electronics Engineering': 'EEE',
+  'Electronics and Communication Engineering': 'ECE',
+  'Mechanical Engineering': 'MECH',
+  'Civil Engineering': 'CIVIL',
+  'Science and Humanities': 'S&H'
+};
+
+/**
+ * Dynamically resolves the currently active, appointed HOD for a department.
+ * Accepts canonical department name or short code (e.g. 'Science and Humanities', 'S&H').
+ * Rejects numeric department IDs safely (returns null) because production departments.id
+ * maps ID 8 to Civil Engineering and has duplicate S&H rows.
+ * Prioritizes the explicit department_hod_appointments mapping table whenever it exists.
+ * Validates department ownership, appointment active status, and effective date window.
+ * For Science and Humanities, the appointment table is strictly authoritative (fails closed if absent, expired, or duplicate).
+ * For other engineering departments not yet onboarded to the appointment registry, preserves existing getDepartmentHod().
+ * If appointment history exists for an engineering department but no active appointment is valid, fails closed.
+ * Falls back to staffs-based resolver ONLY when MySQL confirms the appointment table does not exist (ER_NO_SUCH_TABLE).
+ */
+async function getStaffStatusSchemaFlags(database) {
+  try {
+    const [cols] = await database.execute('SHOW COLUMNS FROM staffs');
+    const names = new Set((cols || []).map(c => String(c?.Field || '').toLowerCase()));
+    return {
+      hasIsActive: names.has('is_active'),
+      hasStatus: names.has('status')
+    };
+  } catch {
+    return { hasIsActive: false, hasStatus: false };
+  }
+}
+
+export async function getActiveDepartmentHod(database, departmentIdentifier) {
+  if (!departmentIdentifier && departmentIdentifier !== 0) return null;
+
+  const isNumericId = typeof departmentIdentifier === 'number' ||
+    (typeof departmentIdentifier === 'string' && /^\d+$/.test(departmentIdentifier.trim()));
+
+  if (isNumericId) {
+    // Never interpret numeric IDs (e.g. 8 is Civil Engineering in production, and S&H has 48 duplicate IDs).
+    return null;
+  }
+
+  const canonicalDept = canonicalizeDepartment(departmentIdentifier);
+  if (!canonicalDept) return null;
+
+  const deptCode = CANONICAL_TO_DEPT_CODE[canonicalDept] || canonicalDept;
+  const aliases = getDepartmentAliases(canonicalDept);
+  const placeholders = aliases.length > 0 ? aliases.map(() => '?').join(', ') : "''";
+  const searchPattern = `%${canonicalDept.toLowerCase()}%`;
+
+  // 1. Authoritative check: department_hod_appointments table
+  try {
+    const { hasIsActive, hasStatus } = await getStaffStatusSchemaFlags(database);
+    const staffStatusSelect = [
+      hasIsActive ? 's.is_active AS staff_is_active' : null,
+      hasStatus ? 's.status AS staff_status' : null
+    ].filter(Boolean).join(', ');
+    const extraStaffCols = staffStatusSelect ? `, ${staffStatusSelect}` : '';
+
+    let apptRows;
+    try {
+      [apptRows] = await database.execute(
+        `SELECT s.id, s.name, s.email, s.department, s.role${extraStaffCols},
+                dha.is_active AS appt_is_active,
+                dha.effective_from, dha.effective_to,
+                dha.department_code, dha.department_name
+         FROM department_hod_appointments dha
+         JOIN staffs s ON s.id = dha.staff_id
+         WHERE dha.is_active = 1
+           AND (
+             dha.department_code = ?
+             OR dha.department_name IN (${placeholders})
+             OR LOWER(dha.department_name) LIKE ?
+           )
+           AND (dha.effective_from <= NOW())
+           AND (dha.effective_to IS NULL OR dha.effective_to >= NOW())
+         ORDER BY dha.effective_from DESC`,
+        [deptCode, ...aliases, searchPattern]
+      );
+    } catch (colErr) {
+      if (colErr.code === 'ER_BAD_FIELD_ERROR' || colErr.errno === 1054) {
+        // Backward-compatibility fallback for tables without department_code or using appointed_at/relieved_at
+        try {
+          [apptRows] = await database.execute(
+            `SELECT s.id, s.name, s.email, s.department, s.role${extraStaffCols},
+                    dha.is_active AS appt_is_active,
+                    dha.effective_from, dha.effective_to,
+                    dha.department_name
+             FROM department_hod_appointments dha
+             JOIN staffs s ON s.id = dha.staff_id
+             WHERE dha.is_active = 1
+               AND (dha.department_name IN (${placeholders}) OR LOWER(dha.department_name) LIKE ?)
+               AND (dha.effective_from <= NOW())
+               AND (dha.effective_to IS NULL OR dha.effective_to >= NOW())
+             ORDER BY dha.effective_from DESC`,
+            [...aliases, searchPattern]
+          );
+        } catch (legacyErr) {
+          if (legacyErr.code === 'ER_BAD_FIELD_ERROR' || legacyErr.errno === 1054) {
+            [apptRows] = await database.execute(
+              `SELECT s.id, s.name, s.email, s.department, s.role${extraStaffCols},
+                      dha.is_active AS appt_is_active,
+                      dha.appointed_at AS effective_from, dha.relieved_at AS effective_to,
+                      dha.department_name
+               FROM department_hod_appointments dha
+               JOIN staffs s ON s.id = dha.staff_id
+               WHERE dha.is_active = 1
+                 AND (dha.department_name IN (${placeholders}) OR LOWER(dha.department_name) LIKE ?)
+                 AND (dha.appointed_at <= NOW())
+                 AND (dha.relieved_at IS NULL OR dha.relieved_at >= NOW())
+               ORDER BY dha.appointed_at DESC`,
+              [...aliases, searchPattern]
+            );
+          } else {
+            throw legacyErr;
+          }
+        }
+      } else {
+        throw colErr;
+      }
+    }
+
+    // Detect multiple active HOD appointments for the same department and fail closed
+    if (apptRows.length > 1) {
+      console.error(`[Security Violation]: Multiple active HOD appointments (${apptRows.length}) detected for department "${canonicalDept}". Failing closed.`);
+      return null;
+    }
+
+    if (apptRows.length === 1) {
+      const appt = apptRows[0];
+      const staffDept = canonicalizeDepartment(appt.department);
+
+      // The appointment registry is the authoritative source of HOD authorization.
+      // An appointed staff member is authorized as HOD regardless of whether staffs.role is 'hod' or 'faculty'.
+      // Validate strictly that the staff member belongs to the appointed department.
+      if (canonicalDept && staffDept !== canonicalDept) {
+        console.error(`[Security Violation]: Appointed HOD staff ${appt.id} department mismatch: staff department="${appt.department}" (expected "${canonicalDept}"). Failing closed.`);
+        return null;
+      }
+
+      // Validate appointment effective date range in application layer as defense in depth
+      const now = new Date();
+      if (appt.effective_from && new Date(appt.effective_from) > now) {
+        console.error(`[Security Violation]: Appointed HOD staff ${appt.id} appointment has not started yet (effective_from: ${appt.effective_from}). Failing closed.`);
+        return null;
+      }
+      if (appt.effective_to && new Date(appt.effective_to) < now) {
+        console.error(`[Security Violation]: Appointed HOD staff ${appt.id} appointment has expired (effective_to: ${appt.effective_to}). Failing closed.`);
+        return null;
+      }
+
+      // Fail closed if appointment is not active or if staff active/status column indicates inactive
+      if (appt.appt_is_active !== undefined && Number(appt.appt_is_active) !== 1) {
+        console.error(`[Security Violation]: HOD appointment for staff ${appt.id} is not active. Failing closed.`);
+        return null;
+      }
+      const isStaffActive =
+        (!hasIsActive || Number(appt.staff_is_active) === 1) &&
+        (!hasStatus || !['inactive', 'disabled', 'suspended', 'terminated'].includes(String(appt.staff_status || '').trim().toLowerCase()));
+      if (!isStaffActive) {
+        console.error(`[Security Violation]: Appointed HOD staff ${appt.id} account is marked inactive. Failing closed.`);
+        return null;
+      }
+
+      // Note: role: 'hod' is set for semantic clarity; no consumer reads this property for authorization.
+      // All authorization uses .id matching via String(staff.id) === String(activeHod.id).
+      return { ...appt, role: 'hod' };
+    }
+
+    // apptRows.length === 0: No active appointment found in appointment table
+    if (canonicalDept === 'Science and Humanities') {
+      // S&H must use the authoritative appointment registry.
+      // If S&H has no active appointment in the registry, deny S&H special authorization (fail-closed).
+      return null;
+    }
+
+    // For other engineering departments:
+    // Check if the department has already been onboarded to department_hod_appointments
+    let historyRows;
+    try {
+      [historyRows] = await database.execute(
+        `SELECT id FROM department_hod_appointments
+         WHERE department_code = ?
+            OR department_name IN (${placeholders})
+            OR LOWER(department_name) LIKE ?
+         LIMIT 1`,
+        [deptCode, ...aliases, searchPattern]
+      );
+    } catch (histErr) {
+      if (histErr.code === 'ER_BAD_FIELD_ERROR' || histErr.errno === 1054) {
+        [historyRows] = await database.execute(
+          `SELECT id FROM department_hod_appointments
+           WHERE department_name IN (${placeholders})
+              OR LOWER(department_name) LIKE ?
+           LIMIT 1`,
+          [...aliases, searchPattern]
+        );
+      } else {
+        throw histErr;
+      }
+    }
+
+    if (historyRows.length > 0) {
+      // Onboarded department with no currently active appointment (position vacant) -> deny access (fail closed)
+      return null;
+    }
+
+    // For other departments that have not yet been onboarded to the appointment registry,
+    // preserve the existing getDepartmentHod() workflow
+    return getDepartmentHod(database, canonicalDept);
+  } catch (err) {
+    // When MySQL confirms that the appointment table does not exist:
+    if (err.code === 'ER_NO_SUCH_TABLE' || err.errno === 1146 || err.sqlState === '42S02') {
+      if (canonicalDept === 'Science and Humanities') {
+        // Science and Humanities strictly requires the authoritative appointment registry.
+        // If the appointment table is missing, fail closed and deny special S&H HOD access (do not fall back).
+        return null;
+      }
+      // For other departments only, preserve the legacy getDepartmentHod() fallback
+      return getDepartmentHod(database, canonicalDept);
+    }
+
+    // Do NOT silently fall back when there is a database connection, permission, query or data-integrity error!
+    console.error(`[Dynamic HOD Resolver Error]: Query failed for department "${canonicalDept}":`, err.message);
+    throw err;
+  }
+}
+
 // Helper to resolve accurate department for notification targeting:
 // MANDATORY RULE: The Subject's Department HOD ALWAYS has authority!
 function resolveSubjectDepartment(sub, targetClass = null) {
@@ -517,54 +753,7 @@ export function isClassAuthorizedForHod(cls, hodDept) {
  * 2. Removing leading honorific titles (Mr, Mrs, Ms, Dr, Prof).
  * 3. Normalizing case, and stripping non-alphanumeric punctuation and spaces.
  */
-export function canonicalizePersonName(rawName) {
-  if (!rawName || typeof rawName !== 'string') return '';
-  let trimmed = rawName.trim();
-  if (!trimmed) return '';
-
-  trimmed = trimmed.replace(/(?:,\s*|\s+)(?:tf\/eng|ap\/phy|tf\/maths|ap\/tamil|ap\/chem)$/i, '').trim();
-  if (!trimmed) return '';
-
-  return trimmed
-    .toLowerCase()
-    .replace(/^(dr|mrs|mr|ms|prof)\.?\s*/i, '')
-    .replace(/[^a-z0-9]/g, '');
-}
-
-/**
- * Checks if a faculty staff member is the verified coordinator or assistant coordinator
- * of the target class using classes.class_coordinator and classes.asst_coordinator.
- * Enforces strict authorization: exact Staff ID matching is preferred, or exact
- * title-stripped full name matching. Short-name, initials, and ambiguous matches are denied.
- */
-export function isStaffClassIncharge(targetClass, staff) {
-  if (!targetClass || !staff) return false;
-
-  const staffId = (staff.id !== undefined && staff.id !== null) ? String(staff.id).trim().toLowerCase() : '';
-  const staffNameCanonical = canonicalizePersonName(staff.name);
-
-  const checkMatch = (rawCoord) => {
-    if (!rawCoord || typeof rawCoord !== 'string') return false;
-    const cleanCoord = rawCoord.trim();
-    if (!cleanCoord) return false;
-
-    // 1. Prefer Exact Staff ID match
-    if (staffId && cleanCoord.toLowerCase() === staffId) return true;
-
-    const coordCanonical = canonicalizePersonName(cleanCoord);
-    // Deny short, partial, or ambiguous strings (require minimum 4 characters)
-    if (!coordCanonical || !staffNameCanonical || coordCanonical.length < 4 || staffNameCanonical.length < 4) {
-      return false;
-    }
-
-    // 2. Exact Title-Stripped and Designation-Stripped Full Name Match
-    if (coordCanonical === staffNameCanonical) return true;
-
-    return false;
-  };
-
-  return checkMatch(targetClass.class_coordinator) || checkMatch(targetClass.asst_coordinator);
-}
+// canonicalizePersonName and isStaffClassIncharge are defined in ../utils/coordinatorMatch.js and re-exported above.
 
 // ─────────────────────────────────────────────────────────────
 // Database Schema Capabilities & Dynamic Fallback Helper
@@ -725,12 +914,17 @@ router.post('/submit', async (req, res) => {
 
     const is2021 = regResult.regulation === '2021';
 
+    const staffDeptCanonical = canonicalizeDepartment(actingStaff.department);
+    const activeDeptHod = staffDeptCanonical ? await getActiveDepartmentHod(conn, staffDeptCanonical) : null;
+    const isCurrentDeptHod = Boolean(activeDeptHod && String(actingStaff.id || '') === String(activeDeptHod.id));
+    const isActingHod = isCurrentDeptHod;
+
     // Role-Based Assignment Authorization & Session Ownership Resolution
     let effectiveStaffId = actingStaff.id;
     if (isPrivileged) {
       // Privileged administrative accounts can submit on behalf of assigned faculty
       effectiveStaffId = staffId || subObj.faculty_id || actingStaff.id;
-    } else if (userRole === 'hod') {
+    } else if (isActingHod) {
       const authDept = getAuthoritativeSubjectDepartment(subObj);
       const hodDept = actingStaff.department;
       const isDeptSubject = authDept && hodDept && (
@@ -761,26 +955,32 @@ router.post('/submit', async (req, res) => {
       } else {
         effectiveStaffId = subObj.faculty_id || actingStaff.id;
       }
+    } else if (userRole === 'faculty' || userRole === 'staff' || userRole === 'hod') {
+      const isAssignedFaculty = String(subObj.faculty_id || '') === String(actingStaff.id);
+      const isCoordinator = isStaffClassIncharge(targetClass, actingStaff);
+
+      if (!isAssignedFaculty && !isCoordinator) {
+        await conn.rollback();
+        return res.status(403).json({ error: 'Access denied: You are not the assigned faculty for this subject.' });
+      }
+      // Prevent faculty impersonation: non-privileged users cannot spoof staffId
+      if (staffId && String(staffId).trim() !== String(actingStaff.id).trim() && (!isCoordinator || String(staffId).trim() !== String(subObj.faculty_id || '').trim())) {
+        await conn.rollback();
+        return res.status(403).json({ error: 'Unauthorized: Cannot submit marks on behalf of another faculty member.' });
+      }
+      effectiveStaffId = isAssignedFaculty ? actingStaff.id : (subObj.faculty_id || actingStaff.id);
     } else if (userRole === 'class_coordinator' || isStaffClassIncharge(targetClass, actingStaff)) {
       const isCoordinator = isStaffClassIncharge(targetClass, actingStaff);
       if (!isCoordinator) {
         await conn.rollback();
         return res.status(403).json({ error: 'Access denied: You are not the assigned Class Incharge for this class.' });
       }
-      // Class Incharge is authorized to Save Draft and Freeze Marks for their assigned class
-      effectiveStaffId = subObj.faculty_id || actingStaff.id;
-    } else if (userRole === 'faculty' || userRole === 'staff') {
-      const isAssignedFaculty = String(subObj.faculty_id || '') === String(actingStaff.id);
-      if (!isAssignedFaculty) {
-        await conn.rollback();
-        return res.status(403).json({ error: 'Access denied: You are not the assigned faculty for this subject.' });
-      }
-      // Prevent faculty impersonation: non-privileged users cannot spoof staffId
-      if (staffId && String(staffId).trim() !== String(actingStaff.id).trim()) {
+      if (staffId && String(staffId).trim() !== String(actingStaff.id).trim() && String(staffId).trim() !== String(subObj.faculty_id || '').trim()) {
         await conn.rollback();
         return res.status(403).json({ error: 'Unauthorized: Cannot submit marks on behalf of another faculty member.' });
       }
-      effectiveStaffId = actingStaff.id;
+      // Class Incharge is authorized to Save Draft and Freeze Marks for their assigned class
+      effectiveStaffId = subObj.faculty_id || actingStaff.id;
     } else {
       await conn.rollback();
       return res.status(403).json({ error: 'Access denied: Your role does not have mark-entry permissions.' });
@@ -1094,7 +1294,7 @@ router.post('/submit', async (req, res) => {
       try {
         const [stRows] = await conn.execute(`SELECT name FROM staffs WHERE id = ?`, [staffId]);
         if (stRows.length > 0) staffName = stRows[0].name;
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // Fetch existing marks and attendance snapshots to calculate audit deltas
@@ -1422,7 +1622,7 @@ router.get('/sessions', async (req, res) => {
     `;
     const params = [];
     const where = [];
-    if (classId)      { where.push('ms.class_id = ?');   params.push(classId); }
+    if (classId) { where.push('ms.class_id = ?'); params.push(classId); }
     if (staffId) {
       const [aliasRows] = await db.query(
         `SELECT id FROM staffs WHERE id = ? OR email = (SELECT email FROM staffs WHERE id = ? LIMIT 1)`,
@@ -1445,7 +1645,7 @@ router.get('/sessions', async (req, res) => {
       where.push(`ms.staff_id IN (${sPlaceholders})`);
       params.push(...fStaffIds);
     }
-    if (subjectId)    { where.push('ms.subject_id = ?'); params.push(subjectId); }
+    if (subjectId) { where.push('ms.subject_id = ?'); params.push(subjectId); }
     if (sessionLabel) { where.push('ms.session_label = ?'); params.push(sessionLabel); }
     if (department) {
       if (department === 'Science and Humanities' || department === 'First Year' || department.toLowerCase().includes('science')) {
@@ -1499,8 +1699,9 @@ router.get('/sessions/:id', async (req, res) => {
     const [sessions] = await db.execute(
       `SELECT ms.*, sub.name AS subject, sub.code, sub.type AS subject_type,
               sub.int1_hours AS sub_int1_hours, sub.int2_hours AS sub_int2_hours,
-              cl.name AS class_name,
-              st.name AS staff_name, st.designation AS staff_designation, st.department AS staff_department
+              cl.name AS class_name, cl.department AS class_dept,
+              st.name AS staff_name, st.designation AS staff_designation, st.department AS staff_department,
+              sub.faculty_id AS sub_faculty_id
        FROM marks_sessions ms
        LEFT JOIN subjects sub ON sub.id = ms.subject_id
        LEFT JOIN classes  cl  ON cl.id  = ms.class_id
@@ -1508,6 +1709,45 @@ router.get('/sessions/:id', async (req, res) => {
        WHERE ms.id = ?`, [id]
     );
     if (!sessions.length) return res.status(404).json({ error: 'Session not found.' });
+
+    // Compute server-verified direct unlock permission for acting user
+    let canUnlock = false;
+    try {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.id) {
+        const staff = await resolveActingStaff(db, authUser.id, authUser.pwf);
+        if (staff) {
+          const staffRole = (staff.role || '').toLowerCase();
+          const staffDeptCanonical = canonicalizeDepartment(staff.department);
+          const isPrivileged = staffRole === 'admin' || staffRole === 'principal' || staffRole === 'vice_principal';
+
+          if (isPrivileged) {
+            canUnlock = true;
+          } else {
+            const authoritativeDept = resolveSubjectDepartment({
+              code: sessions[0].code,
+              name: sessions[0].subject,
+              department: sessions[0].staff_department
+            }, { id: sessions[0].class_id, name: sessions[0].class_name, department: sessions[0].class_dept });
+            const targetClass = { id: sessions[0].class_id, name: sessions[0].class_name, department: sessions[0].class_dept };
+
+            const activeSubHod = await getActiveDepartmentHod(db, authoritativeDept);
+            const isSubjectHod = activeSubHod && String(staff.id || '') === String(activeSubHod.id);
+
+            let isClassHod = false;
+            if (isClassAuthorizedForHod(targetClass, staff.department)) {
+              const classDept = resolveClassOwningDepartment(targetClass) || canonicalizeDepartment(targetClass.department);
+              const activeClassHod = classDept ? await getActiveDepartmentHod(db, classDept) : null;
+              isClassHod = activeClassHod && String(staff.id || '') === String(activeClassHod.id);
+            }
+            canUnlock = Boolean(isSubjectHod || isClassHod);
+          }
+        }
+      }
+    } catch (authErr) {
+      canUnlock = false;
+    }
+    sessions[0].can_unlock = canUnlock;
 
     // Populate exam_date from system_settings if null or undefined
     if (!sessions[0].exam_date) {
@@ -1773,22 +2013,17 @@ router.post('/unlock-session', async (req, res) => {
     const staffDeptCanonical = canonicalizeDepartment(staff.department);
 
     const isPrivileged = staffRole === 'admin' || staffRole === 'principal' || staffRole === 'vice_principal';
-    const isSHAssignedTeachingTarget = session.code === 'MA25C08' &&
-      session.subject_id === 'SUB001' &&
-      String(sessionClassId || '') === 'CL001' &&
-      String(session.sub_faculty_id || '') === 'FAC002';
-
     let isAuthorizedHod = false;
-    if (isSHAssignedTeachingTarget) {
-      isAuthorizedHod = staffRole === 'hod' &&
-        staffDeptCanonical === 'Science and Humanities' &&
-        String(staff.id || '') === 'FAC002' &&
-        String(session.staff_id || '') === 'FAC002';
-    } else {
-      const isSubjectHod = staffRole === 'hod' && staffDeptCanonical === authoritativeDept;
-      const isClassHod = staffRole === 'hod' && targetClass && isClassAuthorizedForHod(targetClass, staff.department);
-      isAuthorizedHod = isSubjectHod || isClassHod;
+    const activeSubHod = await getActiveDepartmentHod(conn, authoritativeDept);
+    const isSubjectHod = activeSubHod && String(staff.id || '') === String(activeSubHod.id);
+
+    let isClassHod = false;
+    if (targetClass && isClassAuthorizedForHod(targetClass, staff.department)) {
+      const classDept = resolveClassOwningDepartment(targetClass) || canonicalizeDepartment(targetClass.department);
+      const activeClassHod = classDept ? await getActiveDepartmentHod(conn, classDept) : null;
+      isClassHod = activeClassHod && String(staff.id || '') === String(activeClassHod.id);
     }
+    isAuthorizedHod = Boolean(isSubjectHod || isClassHod);
 
     if (!isPrivileged && !isAuthorizedHod) {
       await conn.rollback();
@@ -1897,19 +2132,8 @@ router.post('/request-unlock', async (req, res) => {
     }
 
     // 3. Retrieve the authorized HOD for that subject department
-    // If the subject is an assigned teaching subject of S&H faculty in another department (MA25C08 in CL001),
-    // route unlock request notification to S&H HOD strictly when both subject faculty assignment and requester are FAC002
-    let targetHodDept = authoritativeDept;
-    if (
-      subject.code === 'MA25C08' &&
-      effSubjectId === 'SUB001' &&
-      String(finalClassId) === 'CL001' &&
-      String(subject.faculty_id || '') === 'FAC002' &&
-      requestingStaffId === 'FAC002'
-    ) {
-      targetHodDept = 'Science and Humanities';
-    }
-    const hod = await getDepartmentHod(db, targetHodDept);
+    const targetHodDept = authoritativeDept;
+    const hod = await getActiveDepartmentHod(db, targetHodDept);
     if (!hod) {
       console.error(`[Unlock Request Failed]: No active HOD assigned for subject department: ${targetHodDept}.`);
       return res.status(400).json({
@@ -1984,8 +2208,11 @@ router.get('/unlock-requests', async (req, res) => {
       return res.status(403).json({ error: 'Unauthorized: User not found in staff registry.' });
     }
     const staffRole = (staff.role || '').toLowerCase();
+    const staffDeptCanonical = canonicalizeDepartment(staff.department);
     const isPrivileged = staffRole === 'admin' || staffRole === 'principal' || staffRole === 'vice_principal';
-    const isHod = staffRole === 'hod';
+    const activeDeptHod = staffDeptCanonical ? await getActiveDepartmentHod(db, staffDeptCanonical) : null;
+    const isCurrentDeptHod = activeDeptHod && String(staff.id || '') === String(activeDeptHod.id);
+    const isHod = isCurrentDeptHod;
 
     if (!isPrivileged && !isHod) {
       return res.status(403).json({ error: 'Unauthorized: Regular faculty are not authorized to view pending unlock requests.' });
@@ -2054,6 +2281,7 @@ router.get('/unlock-requests', async (req, res) => {
       if (!hodDeptCanonical) {
         return res.json([]);
       }
+
       const filtered = enriched.filter(r => {
         const reqDeptCanonical = canonicalizeDepartment(r.subject_department);
 
@@ -2074,16 +2302,6 @@ router.get('/unlock-requests', async (req, res) => {
           // 2. Legitimate First-Year S&H subjects
           if (reqDeptCanonical === 'Science and Humanities' && !isPG) return true;
 
-          // 3. Assigned teaching subject in other departments (MA25C08 in CL001)
-          // Strictly validate that database-verified subject faculty assignment AND requesting staff ID both belong to FAC002
-          const isAssignedTeaching = r.subject_code === 'MA25C08' &&
-            r.subject_id === 'SUB001' &&
-            String(r.class_id || '') === 'CL001' &&
-            String(r.subject_faculty_id || '') === 'FAC002' &&
-            String(r.staff_id || '') === 'FAC002' &&
-            String(staff.id || '') === 'FAC002';
-          if (isAssignedTeaching) return true;
-
           return false;
         }
 
@@ -2092,7 +2310,11 @@ router.get('/unlock-requests', async (req, res) => {
         const targetClass = { id: r.class_id, name: r.class_name, department: r.class_department };
         return isClassAuthorizedForHod(targetClass, staff.department);
       });
-      return res.json(filtered);
+      const enrichedWithPermissions = filtered.map(item => ({
+        ...item,
+        can_approve: true
+      }));
+      return res.json(enrichedWithPermissions);
     }
 
     // If acting user is Admin / Principal / Vice Principal:
@@ -2104,10 +2326,10 @@ router.get('/unlock-requests', async (req, res) => {
         if (!targetCanonical) return false;
         return canonicalizeDepartment(r.subject_department) === targetCanonical;
       });
-      return res.json(filtered);
+      return res.json(filtered.map(item => ({ ...item, can_approve: true })));
     }
 
-    res.json(enriched);
+    res.json(enriched.map(item => ({ ...item, can_approve: true })));
   } catch (err) {
     if (err.status === 401) {
       return res.status(401).json({ error: err.message });
@@ -2206,22 +2428,17 @@ router.post('/approve-unlock', async (req, res) => {
     const staffDeptCanonical = canonicalizeDepartment(staff.department);
 
     const isPrivileged = staffRole === 'admin' || staffRole === 'principal' || staffRole === 'vice_principal';
-    const isSHAssignedTeachingTarget = reqData.subject_code === 'MA25C08' &&
-      reqData.subject_id === 'SUB001' &&
-      String(reqData.class_id || '') === 'CL001' &&
-      String(reqData.subject_faculty_id || '') === 'FAC002';
-
     let isAuthorizedHod = false;
-    if (isSHAssignedTeachingTarget) {
-      isAuthorizedHod = staffRole === 'hod' &&
-        staffDeptCanonical === 'Science and Humanities' &&
-        String(staff.id || '') === 'FAC002' &&
-        String(reqData.staff_id || '') === 'FAC002';
-    } else {
-      const isSubjectHod = staffRole === 'hod' && staffDeptCanonical === authoritativeDept;
-      const isClassHod = staffRole === 'hod' && targetClass && isClassAuthorizedForHod(targetClass, staff.department);
-      isAuthorizedHod = isSubjectHod || isClassHod;
+    const activeSubHod = await getActiveDepartmentHod(conn, authoritativeDept);
+    const isSubjectHod = activeSubHod && String(staff.id || '') === String(activeSubHod.id);
+
+    let isClassHod = false;
+    if (targetClass && isClassAuthorizedForHod(targetClass, staff.department)) {
+      const classDept = resolveClassOwningDepartment(targetClass) || canonicalizeDepartment(targetClass.department);
+      const activeClassHod = classDept ? await getActiveDepartmentHod(conn, classDept) : null;
+      isClassHod = activeClassHod && String(staff.id || '') === String(activeClassHod.id);
     }
+    isAuthorizedHod = Boolean(isSubjectHod || isClassHod);
 
     if (!isPrivileged && !isAuthorizedHod) {
       await conn.rollback();
@@ -2329,8 +2546,8 @@ router.get('/class-summary', async (req, res) => {
             const cleanClassKey = `${cleanCode}_${classId}`;
             const idClassKey = `${sub.id}_${classId}`;
             const a = allocs[classKey] || allocs[cleanClassKey] || allocs[idClassKey] ||
-                      allocs[sub.id] || allocs[cleanId] || allocs[sub.code] || allocs[cleanCode] ||
-                      Object.values(allocs).find(x => x && (x.id === sub.id || (x.code === sub.code && (!x.class_id || x.class_id === classId))));
+              allocs[sub.id] || allocs[cleanId] || allocs[sub.code] || allocs[cleanCode] ||
+              Object.values(allocs).find(x => x && (x.id === sub.id || (x.code === sub.code && (!x.class_id || x.class_id === classId))));
             if (a) {
               const a1 = (a.int1_hours !== undefined && a.int1_hours !== null && a.int1_hours !== '') ? a.int1_hours : a.int1;
               const a2 = (a.int2_hours !== undefined && a.int2_hours !== null && a.int2_hours !== '') ? a.int2_hours : a.int2;
@@ -2803,7 +3020,10 @@ router.post('/initiate-session', async (req, res) => {
 
     const staffRole = (staff.role || '').toLowerCase();
     const isPrivileged = staffRole === 'admin' || staffRole === 'principal' || staffRole === 'vice_principal';
-    const isHod = staffRole === 'hod';
+    const staffDeptCanonical = canonicalizeDepartment(staff.department);
+    const activeDeptHod = staffDeptCanonical ? await getActiveDepartmentHod(conn, staffDeptCanonical) : null;
+    const isCurrentDeptHod = Boolean(activeDeptHod && String(staff.id || '') === String(activeDeptHod.id));
+    const isHod = isCurrentDeptHod;
 
     const { subjectId, classId, sessionLabel = 'internal1' } = req.body;
     if (!subjectId || !classId) {
@@ -2854,9 +3074,10 @@ router.post('/initiate-session', async (req, res) => {
 
     // 3. Permission checks (Strictly restricted to Privileged admin, Department HOD, and Allocated Faculty)
     const isAllocatedFaculty = String(subject.faculty_id) === String(staff.id);
-    const isDeptHod = isHod && (
-      subject.subject_department === staff.department ||
-      subject.class_department === staff.department
+    const hodCanonical = canonicalizeDepartment(staff.department);
+    const isDeptHod = isHod && hodCanonical && (
+      canonicalizeDepartment(subject.subject_department) === hodCanonical ||
+      canonicalizeDepartment(subject.class_department) === hodCanonical
     );
 
     if (!isPrivileged && !isDeptHod && !isAllocatedFaculty) {

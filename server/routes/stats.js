@@ -1,8 +1,83 @@
 import express from 'express';
 import db from '../db.js';
 import { verifyAuthToken } from './auth.js';
+import {
+  getAuthenticatedUser,
+  resolveActingStaff,
+  getActiveDepartmentHod,
+  canonicalizeDepartment,
+  isStaffClassIncharge
+} from './marks.js';
+import { isApprovedCoordinatorClassRole } from './notifications.js';
 
 const router = express.Router();
+
+/**
+ * Resolves authoritative acting context for protected statistics endpoints.
+ * Strictly requires a verified Bearer token and resolveActingStaff() with pwf validation.
+ * Never trusts client query parameters (role, staffId) as proof of identity.
+ */
+async function resolveStatsActingContext(req) {
+  const authUser = getAuthenticatedUser(req);
+  if (!authUser || !authUser.id) {
+    const err = new Error('Authentication required to access statistics.');
+    err.status = 401;
+    throw err;
+  }
+
+  const staff = await resolveActingStaff(db, authUser.id, authUser.pwf);
+  if (!staff) {
+    const err = new Error('Unauthorized: User not found in staff registry.');
+    err.status = 403;
+    throw err;
+  }
+
+  const queryDept = req.query.department || '';
+  const staffRole = (staff.role || '').toLowerCase();
+
+  if (['admin', 'principal', 'vice_principal'].includes(staffRole)) {
+    return {
+      effectiveRole: staffRole,
+      effectiveDept: queryDept || staff.department || '',
+      effectiveStaffId: staff.id,
+      isPrivileged: true,
+      isAppointedHod: false
+    };
+  }
+
+  const staffDeptCanonical = canonicalizeDepartment(staff.department);
+  const activeDeptHod = staffDeptCanonical ? await getActiveDepartmentHod(db, staffDeptCanonical) : null;
+  const isAppointedHod = Boolean(activeDeptHod && String(staff.id) === String(activeDeptHod.id));
+
+  let isClassCoordinator = false;
+  let coordinatedClassIds = [];
+  if (!isAppointedHod) {
+    const [staffMetaRows] = await db.execute(
+      'SELECT class_role FROM staffs WHERE id = ? LIMIT 1',
+      [staff.id]
+    );
+    const [assignedClasses] = await db.execute(
+      "SELECT id, class_coordinator, asst_coordinator FROM classes WHERE (class_coordinator IS NOT NULL AND TRIM(class_coordinator) <> '') OR (asst_coordinator IS NOT NULL AND TRIM(asst_coordinator) <> '')"
+    );
+    coordinatedClassIds = assignedClasses
+      .filter(c => isStaffClassIncharge(c, staff))
+      .map(c => c.id);
+    isClassCoordinator =
+      staffRole === 'class_coordinator' ||
+      isApprovedCoordinatorClassRole(staffMetaRows[0]?.class_role) ||
+      coordinatedClassIds.length > 0;
+  }
+
+  return {
+    effectiveRole: isAppointedHod ? 'hod' : (isClassCoordinator ? 'class_coordinator' : 'faculty'),
+    effectiveDept: staff.department || '',
+    effectiveStaffId: staff.id,
+    isPrivileged: false,
+    isAppointedHod,
+    isClassCoordinator,
+    coordinatedClassIds
+  };
+}
 
 async function computeYearPerformance({ role, department, staffId }) {
   const dLower = String(department || '').toLowerCase().trim();
@@ -146,14 +221,18 @@ async function computeYearPerformance({ role, department, staffId }) {
 // GET /api/stats?classId=CL001&staffId=STF001&role=hod&department=Information%20Technology
 router.get('/', async (req, res) => {
   try {
-    const { classId, staffId, role, department } = req.query;
+    const { classId } = req.query;
+    const ctx = await resolveStatsActingContext(req);
+    const role = ctx.effectiveRole;
+    const department = ctx.effectiveDept;
+    const staffId = ctx.effectiveStaffId;
 
     let totalStudents = 0;
     let totalSubjects = 0;
     let myTeachingSubjects = 0;
     let assignedClasses = [];
 
-    if (role === 'hod' || role === 'admin') {
+    if (role === 'hod' || ctx.isPrivileged) {
       const dLowerDept = String(department || '').toLowerCase().trim();
       const isFirstYearHod = department && !dLowerDept.includes('computer') && !dLowerDept.includes('data') && !dLowerDept.includes('cse') && (
         department === 'Science and Humanities' ||
@@ -295,7 +374,7 @@ router.get('/', async (req, res) => {
         msWhere = "(c.department LIKE ? OR c.name LIKE ?) AND c.year_label IN ('II', 'III', 'IV')";
         msParams = [`%${department}%`, `%${department}%`];
       }
-    } else if (staffId && role !== 'admin') {
+    } else if (staffId && !ctx.isPrivileged) {
       msJoin = 'JOIN subjects sub ON sub.id = ms.subject_id';
       msWhere = 'sub.faculty_id = ?';
       msParams = [staffId];
@@ -360,14 +439,21 @@ router.get('/', async (req, res) => {
       yearPerformance:    yearPerf,
     });
   } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return res.status(err.status).json({ error: err.message });
+    }
     console.error('GET /stats error:', err);
     res.status(500).json({ error: 'Failed to fetch stats.' });
   }
 });
 
-// GET /api/stats/college (For Principal/Vice Principal)
+// GET /api/stats/college (Strictly for Admin / Principal / Vice Principal)
 router.get('/college', async (req, res) => {
   try {
+    const ctx = await resolveStatsActingContext(req);
+    if (!ctx.isPrivileged) {
+      return res.status(403).json({ error: 'Forbidden: Leadership privileges required to access college-wide statistics.' });
+    }
     // 1. Total Students across College
     const [[{ totalStudents }]] = await db.execute('SELECT COUNT(*) AS totalStudents FROM students');
 
@@ -380,17 +466,26 @@ router.get('/college', async (req, res) => {
     // 4. College Overall Avg Score
     const [[{ collegeAvg }]] = await db.execute('SELECT ROUND(AVG(avg_score), 1) AS collegeAvg FROM marks_sessions WHERE avg_score IS NOT NULL');
 
-    // 5. Department-wise Performance (Average Score per department)
+    // 5. Department-wise Performance (Average Score per department) - Safe from Cartesian product
     const [deptPerformance] = await db.execute(`
-      SELECT 
-        c.department, 
-        COUNT(DISTINCT st.id) as totalStudents,
-        ROUND(AVG(ms.avg_score), 1) as avgScore
-      FROM classes c
-      LEFT JOIN students st ON st.class_id = c.id
-      LEFT JOIN marks_sessions ms ON ms.class_id = c.id
-      WHERE c.department IS NOT NULL
-      GROUP BY c.department
+      SELECT
+        c.department,
+        COALESCE(st_counts.totalStudents, 0) as totalStudents,
+        ROUND(ms_stats.avgScore, 1) as avgScore
+      FROM (SELECT DISTINCT department FROM classes WHERE department IS NOT NULL) c
+      LEFT JOIN (
+        SELECT cl.department, COUNT(DISTINCT s.id) as totalStudents
+        FROM classes cl
+        JOIN students s ON s.class_id = cl.id
+        GROUP BY cl.department
+      ) st_counts ON st_counts.department = c.department
+      LEFT JOIN (
+        SELECT cl.department, AVG(ms.avg_score) as avgScore
+        FROM classes cl
+        JOIN marks_sessions ms ON ms.class_id = cl.id
+        WHERE ms.avg_score IS NOT NULL
+        GROUP BY cl.department
+      ) ms_stats ON ms_stats.department = c.department
     `);
 
     // 6. Monthly college trend
@@ -419,10 +514,53 @@ router.get('/college', async (req, res) => {
       yearPerformance: yearPerf
     });
   } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return res.status(err.status).json({ error: err.message });
+    }
     console.error('GET /stats/college error:', err);
     res.status(500).json({ error: 'Failed to fetch college stats.' });
   }
 });
+
+// Helper: Authoritative Continuous Assessment Subject Eligibility Filter
+// Strictly includes Theory and Theory Cum Lab (Theory-cum-Lab).
+// Strictly excludes Practical/Laboratory, Naan Mudhalvan, Skill Development Courses, Activities, and Project Work.
+const isEligibleTheorySubject = (sub) => {
+  if (!sub) return false;
+  const rawType = String(sub.type || '').trim().toLowerCase();
+  const isTheoryType = rawType === 'theory' || rawType === 'theory cum lab' || rawType === 'theory-cum-lab';
+  if (!isTheoryType) return false;
+
+  const code = String(sub.code || '').trim().toUpperCase();
+  const name = String(sub.name || '').trim().toUpperCase();
+
+  // Exclude subject codes representing non-theory courses
+  if (
+    code === 'LIB' ||
+    code === 'NA' ||
+    code.startsWith('NM') ||
+    code.startsWith('SD')
+  ) {
+    return false;
+  }
+
+  // Exclude non-theory keywords in subject names (even if mistyped as Theory-cum-Lab in DB)
+  if (
+    name.includes('NAAN MUDHALVAN') ||
+    name.includes('SKILL DEVELOPMENT') ||
+    name.includes('LIFE SKILLS') ||
+    name.includes('PHYSICAL EDUCATION') ||
+    name.includes('PROJECT WORK') ||
+    name.includes('LIBRARY') ||
+    name.includes('INTERNSHIP') ||
+    name.includes('PLACEMENT') ||
+    name.includes('CODING HOURS')
+  ) {
+    return false;
+  }
+
+  return true;
+};
 
 // Helper: First Year Class Labels and Sorting
 const getFirstYearClassLabel = (cls) => {
@@ -475,9 +613,13 @@ const getFirstYearSortWeight = (cls) => {
 };
 
 // GET /api/stats/continuous-assessment?sessionLabel=internal1
-// Official Continuous Assessment Analysis Format for Principal / VP
+// Official Continuous Assessment Analysis Format for Admin / Principal / VP
 router.get('/continuous-assessment', async (req, res) => {
   try {
+    const ctx = await resolveStatsActingContext(req);
+    if (!ctx.isPrivileged) {
+      return res.status(403).json({ error: 'Forbidden: Leadership privileges required to access continuous assessment analysis.' });
+    }
     const { sessionLabel = 'internal1' } = req.query;
 
     const depts = [
@@ -494,14 +636,18 @@ router.get('/continuous-assessment', async (req, res) => {
     const results = [];
 
     let totalUgStrengthWithoutFirstYear = 0;
+    let totalUgEvaluatedWithoutFirstYear = 0;
     let totalUgPassedWithoutFirstYear = 0;
 
     let totalFirstYearStrength = 0;
+    let totalFirstYearEvaluated = 0;
     let totalFirstYearPassed = 0;
 
     for (const d of depts) {
       let deptStrength = 0;
+      let deptEvaluated = 0;
       let deptPassed = 0;
+      let deptHasMarks = false;
       const yearRows = [];
 
       if (d.name === 'Science and Humanities') {
@@ -520,14 +666,23 @@ router.get('/continuous-assessment', async (req, res) => {
           );
           const yearStrength = students.length;
           let yearPassed = 0;
+          let evaluatedCount = 0;
+          let hasEnteredMarks = false;
 
+          // Query marks sessions joined with subjects
           const [sessions] = await db.execute(
-            'SELECT id, class_id, subject_id FROM marks_sessions WHERE class_id = ? AND session_label = ?',
+            `SELECT ms.id, ms.class_id, ms.subject_id, ms.status, sub.code, sub.name, sub.type
+             FROM marks_sessions ms
+             JOIN subjects sub ON sub.id = ms.subject_id
+             WHERE ms.class_id = ? AND ms.session_label = ?`,
             [c.id, sessionLabel]
           );
 
-          if (sessions.length > 0 && students.length > 0) {
-            const sessionIds = sessions.map(s => s.id);
+          // Filter to eligible Theory / Theory-cum-Lab sessions
+          const eligibleSessions = sessions.filter(s => isEligibleTheorySubject(s));
+
+          if (eligibleSessions.length > 0 && students.length > 0) {
+            const sessionIds = eligibleSessions.map(s => s.id);
             const sessPlaceholders = sessionIds.map(() => '?').join(',');
             const [attRows] = await db.execute(
               `SELECT student_id, session_id, internal_exam_mark FROM session_attendance WHERE session_id IN (${sessPlaceholders})`,
@@ -540,27 +695,53 @@ router.get('/continuous-assessment', async (req, res) => {
               studentAttMap[a.student_id].push(a);
             });
 
-            students.forEach(st => {
-              const records = studentAttMap[st.id] || [];
-              if (records.length === sessions.length && records.length > 0) {
-                const allPass = records.every(r => {
+            // Check if any valid marks have been entered
+            const anyEntered = attRows.some(a => a.internal_exam_mark !== null && a.internal_exam_mark !== '' && a.internal_exam_mark !== undefined);
+            if (anyEntered) {
+              hasEnteredMarks = true;
+              deptHasMarks = true;
+              evaluatedCount = students.length;
+
+              students.forEach(st => {
+                const records = studentAttMap[st.id] || [];
+                // Check all started eligible sessions
+                const allPass = eligibleSessions.every(sess => {
+                  const r = records.find(rec => rec.session_id === sess.id);
+                  // Rule 1: Not entered -> 0 -> FAIL
+                  // Rule 2: Absent ('AB' or 'A') -> 0 -> FAIL
+                  if (!r || r.internal_exam_mark === null || r.internal_exam_mark === '' || r.internal_exam_mark === undefined || r.internal_exam_mark === 'AB' || r.internal_exam_mark === 'A') {
+                    return false;
+                  }
+                  // Rule 3: Explicit 0 is FAIL; >= 50 is PASS
                   const score = parseFloat(r.internal_exam_mark);
-                  return !isNaN(score) && score >= 50;
+                  return !isNaN(score) && score >= 50.00;
                 });
                 if (allPass) yearPassed++;
-              }
-            });
+              });
+            }
           }
 
-          const passPct = yearStrength > 0 ? ((yearPassed / yearStrength) * 100).toFixed(2) : '0.00';
+          const marksStatus = !hasEnteredMarks
+            ? 'Not Started'
+            : (evaluatedCount === yearStrength ? 'Completed' : 'In Progress');
+          const resultStatus = !hasEnteredMarks
+            ? 'Awaiting Marks'
+            : 'Published';
+          const passPct = hasEnteredMarks && evaluatedCount > 0
+            ? ((yearPassed / evaluatedCount) * 100).toFixed(2)
+            : null;
+
           yearRows.push({
             year: getFirstYearClassLabel(c),
             classId: c.id,
             className: c.name,
             section: c.section,
             strength: yearStrength,
+            evaluated: evaluatedCount,
             passed: yearPassed,
-            percentage: passPct
+            percentage: passPct,
+            marksStatus,
+            resultStatus
           });
         }
 
@@ -597,8 +778,11 @@ router.get('/continuous-assessment', async (req, res) => {
           filteredShRows = nominalRollSh.map(s => ({
             year: s.label,
             strength: s.strength,
+            evaluated: 0,
             passed: s.passed,
-            percentage: s.strength > 0 ? ((s.passed / s.strength) * 100).toFixed(2) : '0.00'
+            percentage: null,
+            marksStatus: 'Not Started',
+            resultStatus: 'Awaiting Marks'
           }));
         }
 
@@ -606,7 +790,12 @@ router.get('/continuous-assessment', async (req, res) => {
         filteredShRows.forEach(r => yearRows.push(r));
 
         deptStrength = yearRows.reduce((sum, r) => sum + r.strength, 0);
+        deptEvaluated = yearRows.reduce((sum, r) => sum + (r.evaluated || 0), 0);
         deptPassed = yearRows.reduce((sum, r) => sum + r.passed, 0);
+
+        totalFirstYearStrength += deptStrength;
+        totalFirstYearEvaluated += deptEvaluated;
+        totalFirstYearPassed += deptPassed;
       } else {
         for (const y of d.years) {
           const [classes] = await db.execute(
@@ -616,101 +805,135 @@ router.get('/continuous-assessment', async (req, res) => {
 
           let yearStrength = 0;
           let yearPassed = 0;
+          let evaluatedCount = 0;
+          let hasEnteredMarks = false;
 
           if (classes.length > 0) {
             const classIds = classes.map(c => c.id);
             const placeholders = classIds.map(() => '?').join(',');
-            
+
             const [students] = await db.execute(
               `SELECT id, name FROM students WHERE class_id IN (${placeholders})`,
               classIds
             );
             yearStrength = students.length;
 
-            // Sessions for these classes
+            // Sessions for these classes joined with subjects for Theory filtering
             const [sessions] = await db.execute(
-              `SELECT id, class_id, subject_id FROM marks_sessions WHERE class_id IN (${placeholders}) AND session_label = ?`,
+              `SELECT ms.id, ms.class_id, ms.subject_id, ms.status, sub.code, sub.name, sub.type
+               FROM marks_sessions ms
+               JOIN subjects sub ON sub.id = ms.subject_id
+               WHERE ms.class_id IN (${placeholders}) AND ms.session_label = ?`,
               [...classIds, sessionLabel]
             );
 
-            if (sessions.length > 0 && students.length > 0) {
-              const sessionIds = sessions.map(s => s.id);
+            const eligibleSessions = sessions.filter(s => isEligibleTheorySubject(s));
+
+            if (eligibleSessions.length > 0 && students.length > 0) {
+              const sessionIds = eligibleSessions.map(s => s.id);
               const sessPlaceholders = sessionIds.map(() => '?').join(',');
               const [attRows] = await db.execute(
                 `SELECT student_id, session_id, internal_exam_mark FROM session_attendance WHERE session_id IN (${sessPlaceholders})`,
                 sessionIds
               );
 
-              // Group attendance by student
               const studentAttMap = {};
               attRows.forEach(a => {
                 if (!studentAttMap[a.student_id]) studentAttMap[a.student_id] = [];
                 studentAttMap[a.student_id].push(a);
               });
 
-              // A student is passed if they passed all conducted sessions with >= 50
-              students.forEach(st => {
-                const records = studentAttMap[st.id] || [];
-                if (records.length === sessions.length && records.length > 0) {
-                  const allPass = records.every(r => {
+              const anyEntered = attRows.some(a => a.internal_exam_mark !== null && a.internal_exam_mark !== '' && a.internal_exam_mark !== undefined);
+              if (anyEntered) {
+                hasEnteredMarks = true;
+                deptHasMarks = true;
+                evaluatedCount = students.length;
+
+                students.forEach(st => {
+                  const records = studentAttMap[st.id] || [];
+                  // Check all started eligible sessions
+                  const allPass = eligibleSessions.every(sess => {
+                    const r = records.find(rec => rec.session_id === sess.id);
+                    // Rule 1: Not entered -> 0 -> FAIL
+                    // Rule 2: Absent ('AB' or 'A') -> 0 -> FAIL
+                    if (!r || r.internal_exam_mark === null || r.internal_exam_mark === '' || r.internal_exam_mark === undefined || r.internal_exam_mark === 'AB' || r.internal_exam_mark === 'A') {
+                      return false;
+                    }
+                    // Rule 3: Explicit 0 is FAIL; >= 50 is PASS
                     const score = parseFloat(r.internal_exam_mark);
-                    return !isNaN(score) && score >= 50;
+                    return !isNaN(score) && score >= 50.00;
                   });
                   if (allPass) yearPassed++;
-                }
-              });
+                });
+              }
             }
           }
 
           deptStrength += yearStrength;
+          deptEvaluated += evaluatedCount;
           deptPassed += yearPassed;
 
-          const passPct = yearStrength > 0 ? ((yearPassed / yearStrength) * 100).toFixed(2) : '0.00';
+          const marksStatus = !hasEnteredMarks
+            ? 'Not Started'
+            : (evaluatedCount === yearStrength ? 'Completed' : 'In Progress');
+          const resultStatus = !hasEnteredMarks
+            ? 'Awaiting Marks'
+            : 'Published';
+          const passPct = hasEnteredMarks && evaluatedCount > 0
+            ? ((yearPassed / evaluatedCount) * 100).toFixed(2)
+            : null;
+
           yearRows.push({
             year: y,
             strength: yearStrength,
+            evaluated: evaluatedCount,
             passed: yearPassed,
-            percentage: passPct
+            percentage: passPct,
+            marksStatus,
+            resultStatus
           });
         }
-      }
 
-      if (d.name === 'Science and Humanities') {
-        totalFirstYearStrength += deptStrength;
-        totalFirstYearPassed += deptPassed;
-      } else {
         totalUgStrengthWithoutFirstYear += deptStrength;
+        totalUgEvaluatedWithoutFirstYear += deptEvaluated;
         totalUgPassedWithoutFirstYear += deptPassed;
       }
 
-      const deptOverallPct = deptStrength > 0 ? ((deptPassed / deptStrength) * 100).toFixed(2) : '0.00';
+      const deptOverallPct = deptHasMarks && deptEvaluated > 0
+        ? ((deptPassed / deptEvaluated) * 100).toFixed(2)
+        : null;
+
       results.push({
         department: d.label,
         departmentFullName: d.name,
         years: yearRows,
         deptStrength,
+        deptEvaluated,
         deptPassed,
-        deptOverallPct
+        deptOverallPct,
+        marksStatus: deptHasMarks ? 'Completed' : 'Not Started',
+        resultStatus: deptHasMarks ? 'Published' : 'Awaiting Marks'
       });
     }
 
-    const overallWithoutFirstYearPct = totalUgStrengthWithoutFirstYear > 0 
-      ? ((totalUgPassedWithoutFirstYear / totalUgStrengthWithoutFirstYear) * 100).toFixed(2) 
-      : '0.00';
+    const overallWithoutFirstYearPct = totalUgEvaluatedWithoutFirstYear > 0
+      ? ((totalUgPassedWithoutFirstYear / totalUgEvaluatedWithoutFirstYear) * 100).toFixed(2)
+      : null;
 
-    const totalCollegeStrength = totalUgStrengthWithoutFirstYear + totalFirstYearStrength;
-    const totalCollegePassed = totalUgPassedWithoutFirstYear + totalFirstYearPassed;
-    const collegeOverallPct = totalCollegeStrength > 0 
-      ? ((totalCollegePassed / totalCollegeStrength) * 100).toFixed(2) 
-      : '0.00';
+    const firstYearOverallPct = totalFirstYearEvaluated > 0
+      ? ((totalFirstYearPassed / totalFirstYearEvaluated) * 100).toFixed(2)
+      : null;
 
-    const firstYearOverallPct = totalFirstYearStrength > 0 
-      ? ((totalFirstYearPassed / totalFirstYearStrength) * 100).toFixed(2) 
-      : '0.00';
+    const totalUgStrength = totalUgStrengthWithoutFirstYear + totalFirstYearStrength;
+    const totalUgEvaluated = totalUgEvaluatedWithoutFirstYear + totalFirstYearEvaluated;
+    const totalUgPassed = totalUgPassedWithoutFirstYear + totalFirstYearPassed;
+    const ugOverallPct = totalUgEvaluated > 0
+      ? ((totalUgPassed / totalUgEvaluated) * 100).toFixed(2)
+      : null;
 
     // ── Postgraduate Programmes Continuous Assessment Analysis ──
     const pgDefs = [
-      { code: 'ME_CSE', name: 'M.E. Computer Science and Engineering', shortName: 'M.E. CSE', dept: 'Computer Science and Engineering', prodIds: ['CL_1794306342'], pattern: 'CSE' },
+      { code: 'ME_CSE', name: 'M.E. Computer Science and Engineering', shortName: 'M.E. CSE', dept: 'Computer Science and Engineering', prodIds: ['CL_1794306342', 'CL_1795140566'], pattern: 'CSE' },
       { code: 'ME_EST', name: 'M.E. Embedded System Technologies', shortName: 'M.E. EST', dept: 'Electronics and Communication Engineering', prodIds: ['CL_1794909437'], pattern: 'EST' },
       { code: 'ME_SE', name: 'M.E. Structural Engineering', shortName: 'M.E. SE', dept: 'Civil Engineering', prodIds: ['CL_1794909933', 'CL_1794909988'], pattern: 'SE' },
       { code: 'ME_MFE', name: 'M.E. Manufacturing Engineering', shortName: 'M.E. MFE', dept: 'Mechanical Engineering', prodIds: ['CL_1794910479', 'CL_1794910622'], pattern: 'MFE' }
@@ -718,6 +941,7 @@ router.get('/continuous-assessment', async (req, res) => {
 
     const pgResults = [];
     let totalPgStrength = 0;
+    let totalPgEvaluated = 0;
     let totalPgPassed = 0;
     let totalPgMarksEntered = false;
 
@@ -726,7 +950,7 @@ router.get('/continuous-assessment', async (req, res) => {
       SELECT c.id, c.name, c.department, c.year_label, c.semester, c.section, COUNT(s.id) AS student_count
       FROM classes c
       LEFT JOIN students s ON s.class_id = c.id
-      WHERE c.id IN ('CL_1794909933', 'CL_1794909988', 'CL_1794306342', 'CL_1794909437', 'CL_1794910479', 'CL_1794910622')
+      WHERE c.id IN ('CL_1794909933', 'CL_1794909988', 'CL_1794306342', 'CL_1795140566', 'CL_1794909437', 'CL_1794910479', 'CL_1794910622')
          OR c.id LIKE 'ME!_%' ESCAPE '!'
          OR c.id LIKE 'ME-%'
          OR c.id LIKE 'PG!_%' ESCAPE '!'
@@ -746,12 +970,19 @@ router.get('/continuous-assessment', async (req, res) => {
 
       const progYears = [];
       let progStrength = 0;
+      let progEvaluated = 0;
       let progPassed = 0;
       let progHasMarks = false;
 
       for (const y of ['I', 'II']) {
-        const yClasses = progClasses.filter(c => String(c.year_label || '').toUpperCase() === y || (y === 'I' && (c.semester == 1 || c.semester == 2)) || (y === 'II' && (c.semester == 3 || c.semester == 4)));
+        const yClasses = progClasses.filter(c =>
+          String(c.year_label || '').toUpperCase() === y ||
+          (y === 'I' && (c.semester == 1 || c.semester == 2)) ||
+          (y === 'II' && (c.semester == 3 || c.semester == 4))
+        );
+
         let yStrength = 0;
+        let yEvaluated = 0;
         let yPassed = 0;
         let yHasMarks = false;
         let yClassesWithCount = [];
@@ -764,15 +995,12 @@ router.get('/continuous-assessment', async (req, res) => {
             classIds
           );
 
-          // Map student count per class as primary source of truth
           const classCountMap = {};
           students.forEach(st => {
             classCountMap[st.class_id] = (classCountMap[st.class_id] || 0) + 1;
           });
 
-          // Primary source of truth: actual records from students table
           yStrength = students.length;
-          // Fallback if students table returned 0: check classes.student_count
           if (yStrength === 0) {
             yStrength = yClasses.reduce((sum, c) => sum + (parseInt(c.student_count, 10) || 0), 0);
           }
@@ -786,62 +1014,90 @@ router.get('/continuous-assessment', async (req, res) => {
             student_count: classCountMap[c.id] ?? (parseInt(c.student_count, 10) || 0)
           }));
 
-          // Check if marks sessions exist with ACTUAL marks entered
           const [sessions] = await db.execute(
-            `SELECT id, class_id, subject_id FROM marks_sessions WHERE class_id IN (${placeholders}) AND (session_label = ? OR session_label LIKE ?)`,
+            `SELECT ms.id, ms.class_id, ms.subject_id, ms.status, sub.code, sub.name, sub.type
+             FROM marks_sessions ms
+             JOIN subjects sub ON sub.id = ms.subject_id
+             WHERE ms.class_id IN (${placeholders}) AND (ms.session_label = ? OR ms.session_label LIKE ?)`,
             [...classIds, sessionLabel, `%${sessionLabel}%`]
           );
 
-          if (sessions.length > 0 && students.length > 0) {
-            const sessionIds = sessions.map(s => s.id);
+          const eligibleSessions = sessions.filter(s => isEligibleTheorySubject(s));
+
+          if (eligibleSessions.length > 0 && students.length > 0) {
+            const sessionIds = eligibleSessions.map(s => s.id);
             const sessPlaceholders = sessionIds.map(() => '?').join(',');
-            // Check actual marks table for entered numeric marks
-            const [enteredMarks] = await db.execute(
-              `SELECT student_id, session_id, marks_obtained FROM marks WHERE session_id IN (${sessPlaceholders}) AND marks_obtained IS NOT NULL`,
+
+            // In PG (R2025), just like UG, pass/fail is evaluated strictly against
+            // session_attendance.internal_exam_mark >= 50 (scaled to 100)
+            const [attRows] = await db.execute(
+              `SELECT student_id, session_id, internal_exam_mark FROM session_attendance WHERE session_id IN (${sessPlaceholders})`,
               sessionIds
             );
 
-            if (enteredMarks.length > 0) {
+            const studentAttMap = {};
+            attRows.forEach(a => {
+              if (!studentAttMap[a.student_id]) studentAttMap[a.student_id] = [];
+              studentAttMap[a.student_id].push(a);
+            });
+
+            const anyEntered = attRows.some(a => a.internal_exam_mark !== null && a.internal_exam_mark !== '' && a.internal_exam_mark !== undefined);
+            if (anyEntered) {
               yHasMarks = true;
               progHasMarks = true;
               totalPgMarksEntered = true;
-              const marksByStudent = {};
-              enteredMarks.forEach(m => {
-                if (!marksByStudent[m.student_id]) marksByStudent[m.student_id] = [];
-                marksByStudent[m.student_id].push(m);
-              });
+              yEvaluated = students.length;
+
               students.forEach(st => {
-                const sMarks = marksByStudent[st.id] || [];
-                if (sMarks.length > 0 && sMarks.every(m => parseFloat(m.marks_obtained) >= 50)) {
-                  yPassed++;
-                }
+                const records = studentAttMap[st.id] || [];
+                // Check all started eligible sessions
+                const allPass = eligibleSessions.every(sess => {
+                  const r = records.find(rec => rec.session_id === sess.id);
+                  // Rule 1: Not entered -> 0 -> FAIL
+                  // Rule 2: Absent ('AB' or 'A') -> 0 -> FAIL
+                  if (!r || r.internal_exam_mark === null || r.internal_exam_mark === '' || r.internal_exam_mark === undefined || r.internal_exam_mark === 'AB' || r.internal_exam_mark === 'A') {
+                    return false;
+                  }
+                  // Rule 3: Explicit 0 is FAIL; >= 50 is PASS
+                  const score = parseFloat(r.internal_exam_mark);
+                  return !isNaN(score) && score >= 50.00;
+                });
+                if (allPass) yPassed++;
               });
             }
           }
         }
 
         progStrength += yStrength;
+        progEvaluated += yEvaluated;
         progPassed += yPassed;
+
+        const isBatchActive = yClasses.length > 0 && yStrength > 0;
+        const passPct = isBatchActive && yHasMarks && yEvaluated > 0
+          ? ((yPassed / yEvaluated) * 100).toFixed(2)
+          : null;
 
         progYears.push({
           year: y === 'I' ? 'I Year (Sem I & II)' : 'II Year (Sem III & IV)',
           yearLabel: y,
           strength: yStrength,
-          passed: yHasMarks ? yPassed : 0,
-          failed: yHasMarks ? Math.max(0, yStrength - yPassed) : 0,
-          marksStatus: yStrength === 0 ? 'No Active Batch' : (yHasMarks ? 'Completed' : 'Not Started'),
-          resultStatus: yStrength === 0 ? 'Future Batch' : (yHasMarks ? 'Published' : 'Awaiting Marks'),
-          percentage: yHasMarks && yStrength > 0 ? ((yPassed / yStrength) * 100).toFixed(2) : null,
-          hasActiveClasses: yClasses.length > 0,
+          evaluated: yEvaluated,
+          passed: yPassed,
+          failed: yHasMarks ? Math.max(0, yEvaluated - yPassed) : 0,
+          marksStatus: !isBatchActive ? 'No Active Batch' : (yHasMarks ? 'Completed' : 'Not Started'),
+          resultStatus: !isBatchActive ? 'Future Batch' : (yHasMarks ? 'Published' : 'Awaiting Marks'),
+          percentage: passPct,
+          hasActiveClasses: isBatchActive,
           classes: yClassesWithCount
         });
       }
 
       totalPgStrength += progStrength;
+      totalPgEvaluated += progEvaluated;
       totalPgPassed += progPassed;
 
-      // Compute batch status dynamically from active years and semesters
-      const activeYears = progYears.filter(yr => yr.strength > 0 || (yr.classes && yr.classes.length > 0));
+      // Compute batch status dynamically from active years and verified class metadata
+      const activeYears = progYears.filter(yr => yr.hasActiveClasses);
       let batchStatus = 'No Active Batch';
       if (activeYears.length === 2) {
         batchStatus = 'Active: I & II Year';
@@ -852,6 +1108,10 @@ router.get('/continuous-assessment', async (req, res) => {
         batchStatus = `Active: ${yr.yearLabel} Year${semStr}`;
       }
 
+      const progOverallPct = progHasMarks && progEvaluated > 0
+        ? ((progPassed / progEvaluated) * 100).toFixed(2)
+        : null;
+
       pgResults.push({
         programmeCode: pg.code,
         programmeName: pg.name,
@@ -861,60 +1121,190 @@ router.get('/continuous-assessment', async (req, res) => {
         regulation: '2025',
         years: progYears,
         progStrength,
+        progEvaluated,
         progPassed,
         batchStatus,
         marksStatus: progStrength === 0 ? 'No Active Batch' : (progHasMarks ? 'Completed' : 'Not Started'),
         resultStatus: progStrength === 0 ? 'Future Batch' : (progHasMarks ? 'Published' : 'Awaiting Marks'),
-        progOverallPct: progHasMarks && progStrength > 0 ? ((progPassed / progStrength) * 100).toFixed(2) : null
+        progOverallPct
+      });
+    }
+
+    const totalCollegeStrength = totalUgStrength + totalPgStrength;
+    const totalCollegeEvaluated = totalUgEvaluated + totalPgEvaluated;
+    const totalCollegePassed = totalUgPassed + totalPgPassed;
+
+    // ── Class-wise Overall Result Calculation ──
+    const [allActiveClasses] = await db.execute(`
+      SELECT c.id, c.name, c.department, c.year_label, c.semester, c.batch, c.section,
+             COUNT(s.id) AS enrolled_count
+      FROM classes c
+      JOIN students s ON s.class_id = c.id
+      GROUP BY c.id
+      HAVING enrolled_count > 0
+      ORDER BY FIELD(c.department, 'Science and Humanities', 'Civil Engineering', 'Computer Science and Engineering', 'Electrical and Electronics Engineering', 'Electronics and Communication Engineering', 'Mechanical Engineering', 'Information Technology', 'Artificial Intelligence and Data Science'),
+               c.semester, c.name
+    `);
+
+    const classResults = [];
+
+    for (const c of allActiveClasses) {
+      // PG matching against pgDefs
+      const matchedPg = pgDefs.find(pg => {
+        if (pg.prodIds.includes(c.id)) return true;
+        const nameUpper = String(c.name || '').toUpperCase();
+        if (nameUpper.includes(pg.pattern) && (nameUpper.startsWith('ME') || nameUpper.includes('M.E.') || c.id.startsWith('ME'))) return true;
+        return false;
+      });
+
+      const isPg = Boolean(matchedPg);
+      const reg = isPg ? '2025' : (c.batch && parseInt(String(c.batch).slice(0, 4), 10) >= 2025 ? '2025' : '2021');
+      const deptName = isPg ? matchedPg.dept : c.department;
+      const progTitle = isPg ? matchedPg.name : (c.department === 'Science and Humanities' ? `B.E. / B.Tech. (${c.name})` : c.name);
+
+      const [students] = await db.execute(
+        'SELECT id, name, roll_no FROM students WHERE class_id = ? ORDER BY roll_no',
+        [c.id]
+      );
+
+      const [sessions] = await db.execute(
+        `SELECT ms.id, ms.class_id, ms.subject_id, ms.status, sub.code, sub.name, sub.type
+         FROM marks_sessions ms
+         JOIN subjects sub ON sub.id = ms.subject_id
+         WHERE ms.class_id = ? AND ms.session_label = ?`,
+        [c.id, sessionLabel]
+      );
+
+      const eligibleSessions = sessions.filter(s => isEligibleTheorySubject(s));
+
+      let overallCount = 0;
+      let passCount = 0;
+      let failCount = 0;
+      let passPercentage = '0.00';
+      let status = 'Session Not Started';
+
+      if (eligibleSessions.length > 0) {
+        status = 'Published';
+        overallCount = students.length;
+
+        const sessionIds = eligibleSessions.map(s => s.id);
+        const sessPlaceholders = sessionIds.map(() => '?').join(',');
+        const [attRows] = await db.execute(
+          `SELECT student_id, session_id, internal_exam_mark
+           FROM session_attendance
+           WHERE session_id IN (${sessPlaceholders})`,
+          sessionIds
+        );
+
+        const studentAttMap = {};
+        attRows.forEach(a => {
+          if (!studentAttMap[a.student_id]) studentAttMap[a.student_id] = [];
+          studentAttMap[a.student_id].push(a);
+        });
+
+        students.forEach(st => {
+          const records = studentAttMap[st.id] || [];
+          const passedAll = eligibleSessions.every(sess => {
+            const r = records.find(rec => rec.session_id === sess.id);
+            // Rule 1: Missing mark (NULL or '') -> 0 -> FAIL (<50)
+            // Rule 2: Absent ('AB' or 'A') -> 0 -> FAIL (<50)
+            if (!r || r.internal_exam_mark === null || r.internal_exam_mark === '' || r.internal_exam_mark === undefined || r.internal_exam_mark === 'AB' || r.internal_exam_mark === 'A') {
+              return false;
+            }
+            // Rule 3: Numeric score check (>= 50 is PASS; < 50 is FAIL)
+            const score = parseFloat(r.internal_exam_mark);
+            return !isNaN(score) && score >= 50.00;
+          });
+
+          if (passedAll) {
+            passCount++;
+          } else {
+            failCount++;
+          }
+        });
+
+        passPercentage = overallCount > 0 ? ((passCount / overallCount) * 100).toFixed(2) : '0.00';
+      }
+
+      classResults.push({
+        classId: c.id,
+        className: c.name,
+        programme: progTitle,
+        department: deptName,
+        regulation: reg,
+        year: c.year_label,
+        semester: c.semester,
+        isPG: isPg,
+        enrolledCount: c.enrolled_count,
+        overallCount,
+        passCount,
+        failCount,
+        passPercentage,
+        status
       });
     }
 
     res.json({
       success: true,
       sessionLabel,
+      classResults,
       departments: results,
       pgProgrammes: pgResults,
       summary: {
         withoutFirstYear: {
           strength: totalUgStrengthWithoutFirstYear,
+          evaluated: totalUgEvaluatedWithoutFirstYear,
           passed: totalUgPassedWithoutFirstYear,
           percentage: overallWithoutFirstYearPct
         },
         firstYear: {
           strength: totalFirstYearStrength,
+          evaluated: totalFirstYearEvaluated,
           passed: totalFirstYearPassed,
           percentage: firstYearOverallPct
         },
         ugOverall: {
-          strength: totalCollegeStrength,
-          passed: totalCollegePassed,
-          percentage: collegeOverallPct
+          strength: totalUgStrength,
+          evaluated: totalUgEvaluated,
+          passed: totalUgPassed,
+          percentage: ugOverallPct
         },
         collegeOverall: {
-          strength: totalCollegeStrength + totalPgStrength,
-          passed: totalCollegePassed + totalPgPassed,
-          percentage: totalPgMarksEntered && (totalCollegeStrength + totalPgStrength) > 0
-            ? (((totalCollegePassed + totalPgPassed) / (totalCollegeStrength + totalPgStrength)) * 100).toFixed(2)
+          strength: totalCollegeStrength,
+          totalCollegeEnrollment: 1249, // Institutional baseline
+          evaluated: totalCollegeEvaluated,
+          passed: totalCollegePassed,
+          percentage: totalCollegeEvaluated > 0
+            ? ((totalCollegePassed / totalCollegeEvaluated) * 100).toFixed(2)
             : null,
           pgAwaitingMarks: !totalPgMarksEntered
         },
         pgSummary: {
           strength: totalPgStrength,
+          evaluated: totalPgEvaluated,
           passed: totalPgPassed,
           marksStatus: totalPgMarksEntered ? 'Completed' : 'Not Started',
           resultStatus: totalPgMarksEntered ? 'Published' : 'Awaiting Marks',
-          percentage: totalPgMarksEntered && totalPgStrength > 0 ? ((totalPgPassed / totalPgStrength) * 100).toFixed(2) : null
+          percentage: totalPgMarksEntered && totalPgEvaluated > 0
+            ? ((totalPgPassed / totalPgEvaluated) * 100).toFixed(2)
+            : null
         },
         combinedInstitutional: {
-          totalStudents: totalCollegeStrength + totalPgStrength,
-          ugStrength: totalCollegeStrength,
+          totalStudents: totalCollegeStrength,
+          totalCollegeEnrollment: 1249,
+          ugStrength: totalUgStrength,
           pgStrength: totalPgStrength,
-          ugPassed: totalCollegePassed,
+          evaluatedStrength: totalCollegeEvaluated,
+          ugPassed: totalUgPassed,
+          pgPassed: totalPgPassed,
           pgStatus: totalPgMarksEntered ? 'Published' : 'Awaiting Marks'
         }
       }
     });
   } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return res.status(err.status).json({ error: err.message });
+    }
     console.error('GET /stats/continuous-assessment error:', err);
     res.status(500).json({ error: 'Failed to fetch continuous assessment stats: ' + err.message });
   }
@@ -923,8 +1313,21 @@ router.get('/continuous-assessment', async (req, res) => {
 // GET /api/stats/hod-marks?department=XYZ&sessionLabel=internal1
 router.get('/hod-marks', async (req, res) => {
   try {
+    const ctx = await resolveStatsActingContext(req);
+    if (!ctx.isPrivileged && ctx.effectiveRole !== 'hod') {
+      return res.status(403).json({ error: 'Forbidden: HOD or Leadership access required.' });
+    }
+
     const { department, sessionLabel = 'internal1' } = req.query;
     if (!department) return res.status(400).json({ error: 'Department is required.' });
+
+    if (!ctx.isPrivileged) {
+      const reqDeptCanonical = canonicalizeDepartment(department);
+      const staffDeptCanonical = canonicalizeDepartment(ctx.effectiveDept);
+      if (!reqDeptCanonical || !staffDeptCanonical || reqDeptCanonical !== staffDeptCanonical) {
+        return res.status(403).json({ error: 'Forbidden: You may only view HOD marks for your own department.' });
+      }
+    }
 
     const dLower = String(department).toLowerCase().trim();
     const isSH = !dLower.includes('computer') && !dLower.includes('data') && !dLower.includes('cse') && (
@@ -933,7 +1336,7 @@ router.get('/hod-marks', async (req, res) => {
       dLower.includes('s&h') ||
       dLower.includes('science')
     );
-    
+
     // Branch configuration
     let branchKeyword = '%';
     let deptAliases = [department];
@@ -1189,15 +1592,13 @@ router.get('/hod-marks', async (req, res) => {
 
     const overallPct = deptStrength > 0 ? ((deptPassed / deptStrength) * 100).toFixed(2) : '0.00';
 
-    // Fetch HOD full name for this department
+    // Fetch HOD full name for this department using authoritative appointment resolver
     let hodName = '';
     try {
-      const [hodRows] = await db.query(
-        "SELECT name FROM staffs WHERE (department = ? OR department LIKE ?) AND role = 'hod' LIMIT 1",
-        [department, `%${department}%`]
-      );
-      if (hodRows && hodRows.length > 0) {
-        hodName = hodRows[0].name;
+      const deptCanonical = canonicalizeDepartment(department) || department;
+      const activeHod = await getActiveDepartmentHod(db, deptCanonical);
+      if (activeHod && activeHod.name) {
+        hodName = activeHod.name;
       }
     } catch (hodErr) {
       console.warn('Could not query HOD name:', hodErr.message);
@@ -1217,6 +1618,9 @@ router.get('/hod-marks', async (req, res) => {
     });
 
   } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return res.status(err.status).json({ error: err.message });
+    }
     console.error('GET /stats/hod-marks error:', err);
     res.status(500).json({ error: 'Failed to fetch HOD marks: ' + err.message });
   }
@@ -1229,66 +1633,39 @@ router.get('/hod-marks', async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 router.get('/assessment-status', async (req, res) => {
   try {
-    let authUser = null;
-    const authHeader = req.headers['authorization'];
-    if (authHeader && typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.slice(7).trim();
-      const verified = verifyAuthToken(token);
-      if (verified && verified.id) {
-        authUser = verified;
-      }
-    }
-
-    const queryRole = req.query.role || authUser?.role || 'admin';
+    const ctx = await resolveStatsActingContext(req);
     const queryDept = req.query.department;
     const queryClassId = req.query.classId;
-    const staffId = req.query.staffId || authUser?.id;
+    const staffId = ctx.effectiveStaffId;
 
-    let effectiveRole = (queryRole || '').toLowerCase();
+    let effectiveRole = ctx.effectiveRole || 'admin';
     if (effectiveRole === 'vice_principal') effectiveRole = 'principal';
 
     let whereClauses = [];
     let params = [];
 
-    // Class Incharge scope check
-    if (effectiveRole === 'class_coordinator' || effectiveRole === 'incharge' || req.query.isClassCoordinator === 'true') {
-      let allowedClassIds = [];
-      if (staffId) {
-        // Query classes where this staff is coordinator or assistant coordinator
-        const [staffRows] = await db.execute('SELECT name, short_name FROM staffs WHERE id = ?', [staffId]);
-        const sName = staffRows[0]?.name || '';
-        const sShort = staffRows[0]?.short_name || '';
-        const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-        const sNorm = norm(sName);
-        const sShortNorm = norm(sShort);
+    // Class Incharge scope check (authoritative server-resolved role & assignments only)
+    if (effectiveRole === 'class_coordinator') {
+      const allowedClassIds = Array.isArray(ctx.coordinatedClassIds) ? ctx.coordinatedClassIds : [];
 
-        const [allClasses] = await db.execute('SELECT id, class_coordinator, asst_coordinator FROM classes');
-        allowedClassIds = allClasses.filter(c => {
-          const cNorm = norm(c.class_coordinator);
-          const aNorm = norm(c.asst_coordinator);
-          return (cNorm && (sNorm.includes(cNorm) || cNorm.includes(sNorm) || (sShortNorm && cNorm.includes(sShortNorm)))) ||
-                 (aNorm && (sNorm.includes(aNorm) || aNorm.includes(sNorm) || (sShortNorm && aNorm.includes(sShortNorm))));
-        }).map(c => c.id);
-      }
-
-      if (queryClassId && allowedClassIds.length > 0) {
+      if (queryClassId && queryClassId !== 'all') {
         if (allowedClassIds.includes(queryClassId)) {
           whereClauses.push('c.id = ?');
           params.push(queryClassId);
         } else {
-          whereClauses.push('c.id IN (' + allowedClassIds.map(() => '?').join(',') + ')');
-          params.push(...allowedClassIds);
+          return res.status(403).json({
+            error: 'Forbidden: You are not assigned as coordinator for the requested class.'
+          });
         }
       } else if (allowedClassIds.length > 0) {
         whereClauses.push('c.id IN (' + allowedClassIds.map(() => '?').join(',') + ')');
         params.push(...allowedClassIds);
-      } else if (queryClassId) {
-        whereClauses.push('c.id = ?');
-        params.push(queryClassId);
+      } else {
+        whereClauses.push('1 = 0');
       }
     } else if (effectiveRole === 'hod') {
-      // HOD scope: strictly department
-      const targetDept = queryDept || authUser?.department || '';
+      // HOD scope: strictly derived from verified staff department (never client queryDept)
+      const targetDept = ctx.effectiveDept || '';
       const dLower = targetDept.toLowerCase();
       const isSH = !dLower.includes('computer') && !dLower.includes('data') && !dLower.includes('cse') && (
         dLower.includes('science') || dLower.includes('humanities') || dLower.includes('first year') || dLower.includes('s&h')
@@ -1302,6 +1679,14 @@ router.get('/assessment-status', async (req, res) => {
       }
 
       if (queryClassId) {
+        whereClauses.push('c.id = ?');
+        params.push(queryClassId);
+      }
+    } else if (effectiveRole === 'faculty' || effectiveRole === 'staff') {
+      // Regular faculty or terminated HOD: restricted to their own assigned subjects
+      whereClauses.push('s.faculty_id = ?');
+      params.push(staffId || '');
+      if (queryClassId && queryClassId !== 'all') {
         whereClauses.push('c.id = ?');
         params.push(queryClassId);
       }
@@ -1553,6 +1938,9 @@ router.get('/assessment-status', async (req, res) => {
     });
 
   } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return res.status(err.status).json({ error: err.message });
+    }
     console.error('GET /stats/assessment-status error:', err);
     res.status(500).json({ error: 'Failed to fetch assessment status: ' + err.message });
   }
