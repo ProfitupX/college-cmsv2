@@ -133,40 +133,21 @@ try {
   assert(calculateAttendanceMark(79) === 0, 'Attendance Mark: 79% -> 0 Marks');
   assert(calculateAttendanceMark(50) === 0, 'Attendance Mark: 50% -> 0 Marks');
 
-  // Canonical Attendance Calculation Suite:
+  // Canonical Attendance Calculation Suite (independent IA1 & IA2):
   const computeAttendancePercentage = ({
     rawHours = 0,
     totalHours = 30,
     assessmentMode = 'internal1',
-    int1HoursAttended = 0,
     int1Hours = 30,
-    int2Hours = 30,
-    labHours = 0,
-    labAttendance = 0
+    int2Hours = 30
   }) => {
     const isInternal2 = String(assessmentMode || '').toLowerCase().trim() === 'internal2';
-    if (isInternal2) {
-      const i1Attd = parseInt(int1HoursAttended || 0, 10);
-      const i2Attd = parseInt(rawHours || 0, 10);
-      const lAttd  = parseInt(labAttendance || 0, 10);
-      const i1Max = parseInt(int1Hours || 30, 10);
-      const i2Max = parseInt(int2Hours || 30, 10);
-      const lMax  = parseInt(labHours || 0, 10);
-
-      if (i1Attd > 0) {
-        const cumAttended = Math.min(i1Max, Math.max(0, i1Attd)) +
-                            Math.min(i2Max, Math.max(0, i2Attd));
-        const cumMax = (i1Max + i2Max) || parseInt(totalHours, 10) || 60;
-        return cumMax > 0 ? Math.min(100, Math.round((cumAttended / cumMax) * 100)) : 0;
-      }
-      const activeMax = i2Max || parseInt(totalHours, 10) || 30;
-      const capped = Math.min(activeMax, Math.max(0, i2Attd));
-      return activeMax > 0 ? Math.min(100, Math.round((capped / activeMax) * 100)) : 0;
-    } else {
-      const tMax = parseInt(int1Hours || totalHours || 30, 10);
-      const capped = Math.min(tMax, Math.max(0, parseInt(rawHours || 0, 10)));
-      return tMax > 0 ? Math.min(100, Math.round((capped / tMax) * 100)) : 0;
-    }
+    const attd = Math.max(0, parseInt(rawHours || 0, 10) || 0);
+    const rawMax = isInternal2 ? (int2Hours || totalHours) : (int1Hours || totalHours);
+    const tMax = parseInt(rawMax, 10) || 0;
+    if (tMax <= 0) return 0;
+    const capped = Math.min(tMax, attd);
+    return Math.min(100, Math.round((capped / tMax) * 100));
   };
 
   const resolveAttendanceMark = (studentId, {
@@ -221,8 +202,8 @@ try {
   assert(resolveAttendanceMark('ST003', { attendanceData: { 'ST003': 27 }, totalHours: 30, assessmentMode: 'internal2', int1AttendanceData: {} }) === 3, 'Internal 2 (No Int1): 27/30 Hours (90%) -> 3 Marks');
   assert(resolveAttendanceMark('ST004', { attendanceData: { 'ST004': 26 }, totalHours: 30, assessmentMode: 'internal2', int1AttendanceData: {} }) === 2, 'Internal 2 (No Int1): 26/30 Hours (87%) -> 2 Marks');
 
-  // Internal 2 with Int 1 recorded:
-  assert(resolveAttendanceMark('ST001', { attendanceData: { 'ST001': 30 }, totalHours: 30, assessmentMode: 'internal2', int1AttendanceData: { 'ST001': 28 }, int1Hours: 30, int2Hours: 30 }) === 5, 'Internal 2 (Cumulative 58/60): (28+30)/60 -> 5 Marks');
+  // Internal 2 independent of Int 1:
+  assert(resolveAttendanceMark('ST001', { attendanceData: { 'ST001': 18 }, totalHours: 20, assessmentMode: 'internal2', int1AttendanceData: { 'ST001': 30 }, int1Hours: 30, int2Hours: 20 }) === 3, 'Internal 2 (Independent of Int1): 18/20 -> 3 Marks even when Int1=30/30');
 
   // Theory-cum-Lab (CS25C07) Attendance Calculation Suite (Verify lab hours do not dilute Theory attendance mark):
   assert(resolveAttendanceMark('ST001', { attendanceData: { 'ST001': 30 }, totalHours: 30, assessmentMode: 'internal2', int1AttendanceData: { 'ST001': 30 }, int1Hours: 30, int2Hours: 30, labHours: 45, labData: { 'ST001': { labAttendance: 30 } } }) === 5, 'Theory-cum-Lab: 30/30 Theory Hours -> 5 Marks (NOT 2m)');
