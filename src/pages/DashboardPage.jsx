@@ -300,17 +300,7 @@ export default function DashboardPage() {
                 clsNameUpper.startsWith('I ') || (/\bI\s+YEAR\b/i.test(clsNameUpper) && !clsNameUpper.includes('II YEAR') && !clsNameUpper.includes('III YEAR') && !clsNameUpper.includes('IV YEAR'))
               );
 
-              // 4. Assigned teaching subject for S&H faculty in other departments (MA25C08 in CL001)
-              // Strictly validate that database-verified subject faculty assignment AND request faculty identity both belong to FAC002
-              const isAssignedTeachingSubject = Boolean(
-                (r.subject_code === 'MA25C08' || r.subject_id === 'SUB001') &&
-                String(r.class_id || '') === 'CL001' &&
-                String(r.subject_faculty_id || '') === 'FAC002' &&
-                String(r.staff_id || '') === 'FAC002' &&
-                String(user?.id || '') === 'FAC002'
-              );
-
-              return Boolean(isFirstYearSHClass || isFirstYearSHSubject || isFallbackSHClass || isAssignedTeachingSubject);
+              return Boolean(isFirstYearSHClass || isFirstYearSHSubject || isFallbackSHClass);
             }
 
             // For every NON-S&H HOD: preserve existing filtering logic EXACTLY
@@ -1032,6 +1022,50 @@ export default function DashboardPage() {
         icon: BookOpen, label: 'Total Departments',
         value: data?.overview?.totalDepartments ?? 0,
         sub: 'Active departments', color: '#22D3EE',
+      },
+    ];
+  } else if (user?.role === 'hod') {
+    const hodStr = data?.studentStrength || {};
+    const deptName = hodStr.department || user?.department || 'Department';
+    const isShHod = Boolean(
+      deptName &&
+      !deptName.toLowerCase().includes('computer') &&
+      !deptName.toLowerCase().includes('data') &&
+      (deptName.toLowerCase().includes('science') ||
+       deptName.toLowerCase().includes('humanities') ||
+       deptName.toLowerCase().includes('first year') ||
+       deptName.toLowerCase().includes('s&h'))
+    );
+    stats = [
+      ...(!isShHod ? [{
+        icon: Users, label: 'UG Students (II–IV)',
+        value: hodStr.ugStudents ?? 0,
+        sub: `${deptName} (II, III & IV Years)`, color: '#2563EB',
+      }] : []),
+      ...(isShHod || (hodStr.firstYearStudents ?? 0) > 0 ? [{
+        icon: Users, label: 'First Year Students',
+        value: hodStr.firstYearStudents ?? 0,
+        sub: `${deptName} (I Year UG)`, color: '#0D9488',
+      }] : []),
+      ...(hodStr.hasPgProgrammes || (hodStr.pgStudents ?? 0) > 0 ? [{
+        icon: Users, label: 'PG Students',
+        value: hodStr.pgStudents ?? 0,
+        sub: `${deptName} PG Programmes`, color: '#7C3AED',
+      }] : []),
+      {
+        icon: Users, label: 'Department Overall Students',
+        value: hodStr.overallStudents ?? (data?.totalStudents ?? 0),
+        sub: `${deptName} Total Enrolled`, color: '#800000',
+      },
+      {
+        icon: BookOpen, label: subjectLabel,
+        value: subjectValue,
+        sub: subjectSubtext, color: '#22D3EE',
+      },
+      {
+        icon: AlertCircle, label: 'Pending Drafts',
+        value: data?.pendingSubmissions ?? 0,
+        sub: 'Awaiting submission', color: '#F59E0B',
       },
     ];
   } else {
@@ -1925,24 +1959,26 @@ export default function DashboardPage() {
                         <div className={styles.requestReason}>
                           "{req.reason}"
                         </div>
-                        <div className={styles.requestActions}>
-                          <button
-                            className={styles.approveBtn}
-                            disabled={unlockActionLoadingId === req.id}
-                            style={{ opacity: unlockActionLoadingId === req.id ? 0.6 : 1, cursor: unlockActionLoadingId === req.id ? 'not-allowed' : 'pointer' }}
-                            onClick={() => handleApproveUnlock(req.id, req.session_id, 'approve')}
-                          >
-                            <Check size={14} /> Approve Unlock
-                          </button>
-                          <button
-                            className={styles.rejectBtn}
-                            disabled={unlockActionLoadingId === req.id}
-                            style={{ opacity: unlockActionLoadingId === req.id ? 0.6 : 1, cursor: unlockActionLoadingId === req.id ? 'not-allowed' : 'pointer' }}
-                            onClick={() => handleApproveUnlock(req.id, req.session_id, 'reject')}
-                          >
-                            <X size={14} /> Reject
-                          </button>
-                        </div>
+                        {req.can_approve === true && (
+                          <div className={styles.requestActions}>
+                            <button
+                              className={styles.approveBtn}
+                              disabled={unlockActionLoadingId === req.id}
+                              style={{ opacity: unlockActionLoadingId === req.id ? 0.6 : 1, cursor: unlockActionLoadingId === req.id ? 'not-allowed' : 'pointer' }}
+                              onClick={() => handleApproveUnlock(req.id, req.session_id, 'approve')}
+                            >
+                              <Check size={14} /> Approve Unlock
+                            </button>
+                            <button
+                              className={styles.rejectBtn}
+                              disabled={unlockActionLoadingId === req.id}
+                              style={{ opacity: unlockActionLoadingId === req.id ? 0.6 : 1, cursor: unlockActionLoadingId === req.id ? 'not-allowed' : 'pointer' }}
+                              onClick={() => handleApproveUnlock(req.id, req.session_id, 'reject')}
+                            >
+                              <X size={14} /> Reject
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })}

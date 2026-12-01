@@ -76,7 +76,8 @@ SELECT
 FROM information_schema.PROCESSLIST
 WHERE (DB = 'college_cms_verify' OR DB IS NULL)
   AND ID <> CONNECTION_ID()
-  AND COMMAND <> 'Binlog Dump';
+  AND COMMAND NOT IN ('Binlog Dump', 'Daemon')
+  AND USER NOT IN ('event_scheduler', 'system user');
 
 -- -------------------------------------------------------------------------------------
 -- DIAGNOSTIC 0C: Active Background Transactions Audit
@@ -459,7 +460,8 @@ SELECT
             SELECT COUNT(*) FROM information_schema.PROCESSLIST 
             WHERE (DB = 'college_cms_verify' OR DB IS NULL) 
               AND ID <> CONNECTION_ID()
-              AND COMMAND <> 'Binlog Dump'
+              AND COMMAND NOT IN ('Binlog Dump', 'Daemon')
+              AND USER NOT IN ('event_scheduler', 'system user')
         ) > 0
             THEN 'RED: CONCURRENT CLIENT THREADS (ACTIVE OR IDLE POOLS) DETECTED ON college_cms_verify OR UNASSIGNED SESSIONS. HALT APPLICATION SERVERS.'
 

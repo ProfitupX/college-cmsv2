@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { adminAPI, settingsAPI, marksAPI } from '../services/api';
 import { useAuth } from '../context/AuthContext';
-import { Shield, Key, Search, Loader, AlertCircle, Save, Settings, BookMarked, Check, X, Filter, Clock, Lock, Unlock, History, RefreshCw, Calendar } from 'lucide-react';
+import { Shield, Key, Search, Loader, AlertCircle, Save, Settings, BookMarked, Check, X, Filter, Clock, Lock, Unlock, History, RefreshCw, Calendar, PlusCircle, Star, CheckCircle2 } from 'lucide-react';
 
 export default function AdminPage() {
   const { user } = useAuth();
@@ -43,10 +43,40 @@ export default function AdminPage() {
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditSubjectTitle, setAuditSubjectTitle] = useState('');
 
-  // Academic Assessment Cycles State (Phase 3B.1 Read-Only)
+  // Academic Assessment Cycles State (Phase 2 Lifecycle & Reopening)
   const [cycleData, setCycleData] = useState(null);
   const [cycleLoading, setCycleLoading] = useState(false);
   const [cycleError, setCycleError] = useState(null);
+  const [cycleActionLoading, setCycleActionLoading] = useState(false);
+  const [cycleActionMsg, setCycleActionMsg] = useState(null);
+  const [reopenModalCycle, setReopenModalCycle] = useState(null);
+  const [reopenReason, setReopenReason] = useState('');
+  const [reopenConfirm, setReopenConfirm] = useState(false);
+  const [reopenSubmitting, setReopenSubmitting] = useState(false);
+  const [reopenStartDate, setReopenStartDate] = useState('');
+  const [reopenStartTime, setReopenStartTime] = useState('');
+  const [reopenEndDate, setReopenEndDate] = useState('');
+  const [reopenEndTime, setReopenEndTime] = useState('');
+
+  // Exceptional Sequence Override Modal State (Admin Only)
+  const [overrideModalCycle, setOverrideModalCycle] = useState(null);
+  const [overrideUnmetPrereq, setOverrideUnmetPrereq] = useState('');
+  const [overrideReason, setOverrideReason] = useState('');
+  const [overrideConfirm, setOverrideConfirm] = useState(false);
+  const [overrideSubmitting, setOverrideSubmitting] = useState(false);
+
+  // Dynamic Academic Year Management State
+  const [academicYears, setAcademicYears] = useState([]);
+  const [selectedAyId, setSelectedAyId] = useState(null);
+  const [ayModalOpen, setAyModalOpen] = useState(false);
+  const [ayStartYear, setAyStartYear] = useState(new Date().getFullYear());
+  const [ayGenerateCycles, setAyGenerateCycles] = useState(true);
+  const [aySubmitting, setAySubmitting] = useState(false);
+
+  // Switch Current Academic Year Modal State
+  const [switchAyModalOpen, setSwitchAyModalOpen] = useState(false);
+  const [switchOverrideReason, setSwitchOverrideReason] = useState('');
+  const [switchSubmitting, setSwitchSubmitting] = useState(false);
 
   useEffect(() => {
     if (user?.role === 'admin') {
@@ -69,19 +99,283 @@ export default function AdminPage() {
     }
   }, [activeTab, user]);
 
-  useEffect(() => {
-    if (activeTab === 'cycles' && user?.role === 'admin') {
+  const loadCycleData = (targetAyId) => {
+    if (user?.role === 'admin') {
       setCycleLoading(true);
       setCycleError(null);
-      settingsAPI.getActiveCycle()
-        .then(res => setCycleData(res))
+      settingsAPI.getAcademicYears()
+        .then(ayRes => {
+          const years = ayRes?.academicYears || [];
+          setAcademicYears(years);
+
+          let ayIdToLoad = targetAyId;
+          if (!ayIdToLoad) {
+            if (selectedAyId && years.some(y => y.id === selectedAyId)) {
+              ayIdToLoad = selectedAyId;
+            } else {
+              const currentYear = years.find(y => y.isCurrent) || years[0];
+              ayIdToLoad = currentYear?.id || null;
+            }
+          }
+          setSelectedAyId(ayIdToLoad);
+
+          return settingsAPI.getCycles(ayIdToLoad);
+        })
+        .then(res => {
+          if (res && res.cycles) {
+            setCycleData(res);
+          } else {
+            return settingsAPI.getActiveCycle().then(setCycleData);
+          }
+        })
         .catch(err => {
-          console.error('Failed to load active cycle:', err);
-          setCycleError(err?.message || 'Academic cycle configuration is not available. Required database schema has not been installed.');
+          settingsAPI.getActiveCycle()
+            .then(setCycleData)
+            .catch(cErr => {
+              console.error('Failed to load cycles:', cErr);
+              setCycleError(cErr?.message || 'Academic cycle configuration is not available.');
+            });
         })
         .finally(() => setCycleLoading(false));
     }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'cycles' && user?.role === 'admin') {
+      loadCycleData();
+    }
   }, [activeTab, user]);
+
+  const openAddAyModal = () => {
+    const latestStartYear = academicYears.length > 0
+      ? Math.max(...academicYears.map(y => parseInt(String(y.code).split(/[-–]/)[0], 10)).filter(n => !isNaN(n))) + 1
+      : new Date().getFullYear();
+    setAyStartYear(latestStartYear);
+    setAyGenerateCycles(true);
+    setAyModalOpen(true);
+  };
+
+  const handleCreateAySubmit = () => {
+    const sYear = parseInt(ayStartYear, 10);
+    const eYear = sYear + 1;
+    if (isNaN(sYear) || sYear < 2000 || sYear > 2100) {
+      alert('Please enter a valid 4-digit start year between 2000 and 2100.');
+      return;
+    }
+
+    setAySubmitting(true);
+    settingsAPI.createAcademicYear({
+      startYear: sYear,
+      endYear: eYear,
+      generateCycles: ayGenerateCycles
+    })
+      .then(res => {
+        setCycleActionMsg({ type: 'success', text: res.message || `Academic Year '${res.academicYear?.code}' created successfully.` });
+        setAyModalOpen(false);
+        loadCycleData(res.academicYear?.id);
+      })
+      .catch(err => {
+        alert(err?.message || 'Failed to create academic year.');
+      })
+      .finally(() => setAySubmitting(false));
+  };
+
+  const handleGenerateCyclesForSelectedAy = () => {
+    if (!selectedAyId) return;
+    setCycleActionLoading(true);
+    setCycleActionMsg(null);
+    settingsAPI.generateCycles(selectedAyId)
+      .then(res => {
+        setCycleActionMsg({ type: 'success', text: res.message || 'Cycles generated successfully.' });
+        loadCycleData(selectedAyId);
+      })
+      .catch(err => {
+        setCycleActionMsg({ type: 'error', text: err?.message || 'Failed to generate cycles.' });
+      })
+      .finally(() => setCycleActionLoading(false));
+  };
+
+  const handleSwitchCurrentAySubmit = () => {
+    if (!selectedAyId) return;
+    const targetAy = academicYears.find(y => y.id === selectedAyId);
+    if (!targetAy) return;
+
+    const currentYear = academicYears.find(y => y.isCurrent);
+    const currentHasActive = currentYear && Number(currentYear.activeCycleCount) > 0;
+
+    if (currentHasActive && (!switchOverrideReason || switchOverrideReason.trim().length < 15)) {
+      alert('A mandatory administrative override justification of at least 15 characters is required to switch academic years while a cycle is active.');
+      return;
+    }
+
+    setSwitchSubmitting(true);
+    settingsAPI.setCurrentAcademicYear(selectedAyId, {
+      override: currentHasActive,
+      reason: switchOverrideReason.trim()
+    })
+      .then(res => {
+        setCycleActionMsg({ type: 'success', text: res.message || `Academic Year '${targetAy.code}' is now current.` });
+        setSwitchAyModalOpen(false);
+        setSwitchOverrideReason('');
+        loadCycleData(selectedAyId);
+      })
+      .catch(err => {
+        alert(err?.message || 'Failed to designate current academic year.');
+      })
+      .finally(() => setSwitchSubmitting(false));
+  };
+
+  const handleCycleStatusTransition = (cycleId, targetStatus) => {
+    if (!window.confirm(`Are you sure you want to transition this assessment cycle to ${targetStatus}?`)) {
+      return;
+    }
+    setCycleActionLoading(true);
+    setCycleActionMsg(null);
+    settingsAPI.updateCycleStatus(cycleId, targetStatus)
+      .then(res => {
+        setCycleActionMsg({ type: 'success', text: res.message || `Cycle transitioned to ${targetStatus} successfully.` });
+        loadCycleData(selectedAyId);
+      })
+      .catch(err => {
+        if (err?.code?.startsWith('SEQUENCE_VIOLATION_') || err?.canOverride) {
+          const targetCycle = (cycleData?.cycles || []).find(c => c.id === cycleId);
+          setOverrideModalCycle(targetCycle || { id: cycleId, name: `Cycle #${cycleId}`, cycle_type: 'CYCLE' });
+          setOverrideUnmetPrereq(err?.unmetPrerequisite || err?.error || err?.message || 'Sequence prerequisite not satisfied.');
+          setOverrideReason('');
+          setOverrideConfirm(false);
+        } else {
+          setCycleActionMsg({ type: 'error', text: err?.message || `Failed to transition cycle to ${targetStatus}.` });
+        }
+      })
+      .finally(() => setCycleActionLoading(false));
+  };
+
+  const handleOverrideSubmit = () => {
+    if (!overrideModalCycle || !overrideConfirm || overrideReason.trim().length < 15) return;
+    setOverrideSubmitting(true);
+    settingsAPI.updateCycleStatus(overrideModalCycle.id, 'ACTIVE', {
+      override: true,
+      overrideConfirm: true,
+      reason: overrideReason.trim()
+    })
+      .then(res => {
+        setCycleActionMsg({
+          type: 'success',
+          text: `Assessment cycle '${overrideModalCycle.name}' activated with Admin Exceptional Sequence Override. Recorded reason: "${overrideReason.trim()}".`
+        });
+        setOverrideModalCycle(null);
+        setOverrideReason('');
+        setOverrideConfirm(false);
+        loadCycleData(selectedAyId);
+      })
+      .catch(err => {
+        alert(err?.message || 'Failed to execute sequence override.');
+      })
+      .finally(() => setOverrideSubmitting(false));
+  };
+
+  const formatLocalDate = (d) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const formatLocalTime = (d) => {
+    const h = String(d.getHours()).padStart(2, '0');
+    const m = String(d.getMinutes()).padStart(2, '0');
+    return `${h}:${m}`;
+  };
+
+  const openReopenModal = (cycle) => {
+    const now = new Date();
+    const defaultEnd = new Date(now.getTime() + 48 * 60 * 60 * 1000); // 48-hour convenient default
+    setReopenModalCycle(cycle);
+    setReopenReason('');
+    setReopenConfirm(false);
+    setReopenStartDate(formatLocalDate(now));
+    setReopenStartTime(formatLocalTime(now));
+    setReopenEndDate(formatLocalDate(defaultEnd));
+    setReopenEndTime(formatLocalTime(defaultEnd));
+  };
+
+  const closeReopenModal = () => {
+    setReopenModalCycle(null);
+    setReopenReason('');
+    setReopenConfirm(false);
+    setReopenStartDate('');
+    setReopenStartTime('');
+    setReopenEndDate('');
+    setReopenEndTime('');
+  };
+
+  const getReopenDurationInfo = () => {
+    if (!reopenStartDate || !reopenStartTime || !reopenEndDate || !reopenEndTime) return null;
+    const start = new Date(`${reopenStartDate}T${reopenStartTime}`);
+    const end = new Date(`${reopenEndDate}T${reopenEndTime}`);
+    if (isNaN(start.getTime()) || isNaN(end.getTime())) return { error: 'Invalid date or time.' };
+
+    const diffMs = end.getTime() - start.getTime();
+    if (diffMs <= 0) return { error: 'Reopening end date/time must be strictly later than start date/time.' };
+
+    const isPast = start.getTime() < Date.now() - 10 * 60 * 1000;
+    if (isPast) return { error: 'Reopening start date/time cannot be in the past.' };
+
+    const totalHours = Math.round((diffMs / (1000 * 60 * 60)) * 10) / 10;
+    const days = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+    const hours = Math.floor((diffMs % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+    const mins = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
+
+    const parts = [];
+    if (days > 0) parts.push(`${days} day${days > 1 ? 's' : ''}`);
+    if (hours > 0) parts.push(`${hours} hr${hours > 1 ? 's' : ''}`);
+    if (mins > 0 && days === 0) parts.push(`${mins} min`);
+    if (parts.length === 0) parts.push(`${totalHours} hours`);
+
+    return {
+      durationStr: parts.join(', '),
+      totalHours,
+      start,
+      end,
+      isValid: true
+    };
+  };
+
+  const handleReopenSubmit = () => {
+    if (!reopenModalCycle) return;
+    const durationInfo = getReopenDurationInfo();
+    if (!durationInfo || !durationInfo.isValid) {
+      alert(durationInfo?.error || 'A valid reopening schedule (start and expiry) is required.');
+      return;
+    }
+    if (reopenReason.trim().length < 15) {
+      alert('A mandatory audit justification of at least 15 characters is required.');
+      return;
+    }
+    if (!reopenConfirm) {
+      alert('Please check the confirmation box to authorize exceptional reopening.');
+      return;
+    }
+
+    setReopenSubmitting(true);
+    settingsAPI.reopenCycle(reopenModalCycle.id, {
+      startDate: reopenStartDate,
+      startTime: reopenStartTime,
+      endDate: reopenEndDate,
+      endTime: reopenEndTime,
+      reason: reopenReason.trim(),
+      confirm: true
+    })
+      .then(res => {
+        setCycleActionMsg({ type: 'success', text: res.message || 'Assessment cycle reopened successfully.' });
+        closeReopenModal();
+        loadCycleData(selectedAyId);
+      })
+      .catch(err => {
+        alert(err?.message || 'Failed to reopen assessment cycle.');
+      })
+      .finally(() => setReopenSubmitting(false));
+  };
 
   const loadUnlockRequests = () => {
     if (user?.role === 'admin') {
@@ -211,6 +505,178 @@ export default function AdminPage() {
     } finally {
       setEnvSaving(false);
     }
+  };
+
+  const renderCycleCard = (cycle) => {
+    const isReopened = Boolean(cycle.reopening_expires_at);
+    const isExpired = isReopened && (new Date(cycle.reopening_expires_at).getTime() < Date.now());
+
+    const allCycles = cycleData?.cycles || [];
+    const odd1 = allCycles.find(c => c.cycle_type === 'ODD_INTERNAL_1');
+    const odd2 = allCycles.find(c => c.cycle_type === 'ODD_INTERNAL_2');
+    const isCompleted = (c) => c && ['COMPLETED', 'LOCKED', 'ARCHIVED'].includes(c.status);
+
+    let sequencePrerequisiteMsg = null;
+    if (cycle.cycle_type.startsWith('EVEN_') && (!isCompleted(odd1) || !isCompleted(odd2))) {
+      sequencePrerequisiteMsg = 'Requires both ODD IA1 and ODD IA2 to be Completed or Locked';
+    }
+
+    return (
+      <div key={cycle.id} style={{
+        background: 'var(--bg)',
+        border: '1px solid var(--border-solid)',
+        borderRadius: '8px',
+        padding: '16px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span style={{ fontWeight: 700, fontSize: '0.95rem', color: 'var(--text-primary)' }}>
+            {cycle.name}
+          </span>
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+            {isReopened && (
+              <span style={{
+                fontSize: '0.7rem',
+                fontWeight: 700,
+                padding: '2px 8px',
+                borderRadius: '6px',
+                background: isExpired ? '#FEE2E2' : '#FEF3C7',
+                color: isExpired ? '#B91C1C' : '#92400E',
+                border: '1px solid var(--border-solid)'
+              }}>
+                {isExpired ? 'Reopen Expired' : 'Reopened Window Active'}
+              </span>
+            )}
+            <span style={{
+              fontSize: '0.72rem',
+              fontWeight: 700,
+              padding: '2px 8px',
+              borderRadius: '6px',
+              background: cycle.status === 'ACTIVE' ? '#D1FAE5' : cycle.status === 'LOCKED' ? '#F3E8FF' : cycle.status === 'COMPLETED' ? '#FEF3C7' : '#EFF6FF',
+              color: cycle.status === 'ACTIVE' ? '#065F46' : cycle.status === 'LOCKED' ? '#6B21A8' : cycle.status === 'COMPLETED' ? '#92400E' : '#1D4ED8',
+              border: '1px solid var(--border-solid)'
+            }}>
+              {cycle.status}
+            </span>
+          </div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '6px 12px', fontSize: '0.82rem' }}>
+          <span style={{ color: 'var(--text-muted)' }}>Type:</span>
+          <span style={{ fontWeight: 600, fontFamily: 'monospace' }}>{cycle.cycle_type}</span>
+          <span style={{ color: 'var(--text-muted)' }}>Deadline:</span>
+          <span style={{ fontWeight: 600 }}>{cycle.marks_entry_deadline ? new Date(cycle.marks_entry_deadline).toLocaleString('en-IN') : 'Not Set'}</span>
+          {isReopened && (
+            <>
+              <span style={{ color: 'var(--text-muted)' }}>Reopen Expiry:</span>
+              <span style={{ fontWeight: 600, color: isExpired ? '#DC2626' : '#D97706' }}>
+                {new Date(cycle.reopening_expires_at).toLocaleString('en-IN')}
+              </span>
+            </>
+          )}
+          <span style={{ color: 'var(--text-muted)' }}>Cycle ID:</span>
+          <span style={{ fontWeight: 600, fontFamily: 'monospace' }}>{cycle.id}</span>
+        </div>
+
+        {sequencePrerequisiteMsg && cycle.status === 'PLANNED' && (
+          <div style={{
+            fontSize: '0.74rem',
+            color: '#B45309',
+            background: '#FEF3C7',
+            border: '1px solid #FCD34D',
+            padding: '6px 10px',
+            borderRadius: '6px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '8px'
+          }}>
+            <span>⏳ Prerequisite: {sequencePrerequisiteMsg}</span>
+            <button
+              onClick={() => {
+                setOverrideModalCycle(cycle);
+                setOverrideUnmetPrereq(sequencePrerequisiteMsg);
+                setOverrideReason('');
+                setOverrideConfirm(false);
+              }}
+              style={{
+                background: '#DC2626',
+                color: '#fff',
+                border: 'none',
+                borderRadius: '4px',
+                padding: '3px 8px',
+                fontSize: '0.72rem',
+                fontWeight: 700,
+                cursor: 'pointer'
+              }}
+              title="Override this institutional sequence restriction (Admin only)"
+            >
+              Override Sequence Restriction
+            </button>
+          </div>
+        )}
+
+        {/* Phase 2 Interactive Lifecycle Controls */}
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '4px', paddingTop: '10px', borderTop: '1px solid var(--border-solid)' }}>
+          {cycle.status === 'PLANNED' && (
+            <button
+              disabled={cycleActionLoading}
+              onClick={() => handleCycleStatusTransition(cycle.id, 'ACTIVE')}
+              style={{ background: '#10B981', color: '#fff', border: 'none', borderRadius: '6px', padding: '6px 12px', fontSize: '0.8rem', fontWeight: 600, cursor: 'pointer' }}
+            >
+              Activate Cycle
+            </button>
+          )}
+          {cycle.status === 'ACTIVE' && (
+            <>
+              <button
+                disabled={cycleActionLoading}
+                onClick={() => handleCycleStatusTransition(cycle.id, 'COMPLETED')}
+                style={{ background: '#F59E0B', color: '#fff', border: 'none', borderRadius: '6px', padding: '6px 12px', fontSize: '0.8rem', fontWeight: 600, cursor: 'pointer' }}
+              >
+                Complete Cycle
+              </button>
+              <button
+                disabled={cycleActionLoading}
+                onClick={() => handleCycleStatusTransition(cycle.id, 'LOCKED')}
+                style={{ background: '#6B7280', color: '#fff', border: 'none', borderRadius: '6px', padding: '6px 12px', fontSize: '0.8rem', fontWeight: 600, cursor: 'pointer' }}
+              >
+                Lock Cycle
+              </button>
+            </>
+          )}
+          {cycle.status === 'COMPLETED' && (
+            <>
+              <button
+                disabled={cycleActionLoading}
+                onClick={() => handleCycleStatusTransition(cycle.id, 'LOCKED')}
+                style={{ background: '#6B7280', color: '#fff', border: 'none', borderRadius: '6px', padding: '6px 12px', fontSize: '0.8rem', fontWeight: 600, cursor: 'pointer' }}
+              >
+                Lock Cycle
+              </button>
+              <button
+                disabled={cycleActionLoading}
+                onClick={() => openReopenModal(cycle)}
+                style={{ background: 'rgba(99, 102, 241, 0.1)', color: '#4F46E5', border: '1px solid rgba(99, 102, 241, 0.3)', borderRadius: '6px', padding: '6px 12px', fontSize: '0.8rem', fontWeight: 600, cursor: 'pointer' }}
+              >
+                Exceptional Reopen
+              </button>
+            </>
+          )}
+          {cycle.status === 'LOCKED' && (
+            <button
+              disabled={cycleActionLoading}
+              onClick={() => openReopenModal(cycle)}
+              style={{ background: 'rgba(99, 102, 241, 0.1)', color: '#4F46E5', border: '1px solid rgba(99, 102, 241, 0.3)', borderRadius: '6px', padding: '6px 12px', fontSize: '0.8rem', fontWeight: 600, cursor: 'pointer' }}
+            >
+              Exceptional Reopen
+            </button>
+          )}
+        </div>
+      </div>
+    );
   };
 
   const filteredStaffs = staffs.filter(s => {
@@ -965,16 +1431,58 @@ export default function AdminPage() {
           </>
         ) : activeTab === 'cycles' ? (
           <>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
               <div>
                 <h3 style={{ margin: '0 0 4px', fontSize: '1.1rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <Calendar size={20} color="var(--primary)" /> Academic Assessment Cycles
                 </h3>
                 <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-                  Read-only view of academic year, semester cycle, and internal assessment configurations.
+                  Institutional assessment cycle lifecycle management and exceptional custom reopenings.
                 </span>
               </div>
+              <button
+                onClick={loadCycleData}
+                disabled={cycleLoading || cycleActionLoading}
+                style={{
+                  background: 'var(--surface-hover)',
+                  border: '1px solid var(--border-solid)',
+                  borderRadius: '6px',
+                  padding: '6px 12px',
+                  fontSize: '0.82rem',
+                  fontWeight: 600,
+                  cursor: (cycleLoading || cycleActionLoading) ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                <RefreshCw size={14} className={cycleLoading ? 'spinner' : ''} /> Refresh
+              </button>
             </div>
+
+            {cycleActionMsg && (
+              <div style={{
+                padding: '12px 16px',
+                borderRadius: '8px',
+                marginBottom: '16px',
+                fontSize: '0.88rem',
+                background: cycleActionMsg.type === 'success' ? '#ECFDF5' : '#FEF2F2',
+                color: cycleActionMsg.type === 'success' ? '#065F46' : '#991B1B',
+                border: `1px solid ${cycleActionMsg.type === 'success' ? '#A7F3D0' : '#FCA5A5'}`,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between'
+              }}>
+                <span>{cycleActionMsg.text}</span>
+                <button
+                  onClick={() => setCycleActionMsg(null)}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', fontWeight: 'bold', color: 'inherit' }}
+                >
+                  ✕
+                </button>
+              </div>
+            )}
 
             {cycleLoading ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '40px', justifyContent: 'center' }}>
@@ -1002,6 +1510,159 @@ export default function AdminPage() {
               </div>
             ) : (
               <div>
+                {/* ── ACADEMIC YEAR MANAGEMENT BAR ────────────────── */}
+                <div style={{
+                  background: 'var(--surface)',
+                  border: '1px solid var(--border-solid)',
+                  borderRadius: '10px',
+                  padding: '16px 20px',
+                  marginBottom: '20px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '14px'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: '0.88rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <Calendar size={18} color="var(--primary)" /> Academic Year:
+                    </div>
+                    {academicYears.length > 0 ? (
+                      <select
+                        value={selectedAyId || ''}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value, 10);
+                          if (!isNaN(val)) {
+                            setSelectedAyId(val);
+                            loadCycleData(val);
+                          }
+                        }}
+                        style={{
+                          padding: '6px 12px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--border-solid)',
+                          background: 'var(--bg)',
+                          color: 'var(--text-primary)',
+                          fontWeight: 600,
+                          fontSize: '0.88rem',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {academicYears.map(ay => (
+                          <option key={ay.id} value={ay.id}>
+                            {ay.code} {ay.isCurrent ? '★ (Current)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                        {cycleData?.academicYear || 'Loading academic years...'}
+                      </span>
+                    )}
+
+                    {/* Current vs Historical Badge */}
+                    {cycleData?.isCurrent ? (
+                      <span style={{
+                        padding: '4px 10px',
+                        borderRadius: '12px',
+                        background: '#ECFDF5',
+                        color: '#065F46',
+                        border: '1px solid #A7F3D0',
+                        fontSize: '0.78rem',
+                        fontWeight: 700,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '4px'
+                      }}>
+                        <CheckCircle2 size={13} /> CURRENT ACADEMIC YEAR
+                      </span>
+                    ) : (
+                      <span style={{
+                        padding: '4px 10px',
+                        borderRadius: '12px',
+                        background: '#FEF3C7',
+                        color: '#92400E',
+                        border: '1px solid #FCD34D',
+                        fontSize: '0.78rem',
+                        fontWeight: 600,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '4px'
+                      }}>
+                        HISTORICAL / NON-CURRENT
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Actions */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    {!cycleData?.isCurrent && selectedAyId && (
+                      <button
+                        onClick={() => {
+                          setSwitchOverrideReason('');
+                          setSwitchAyModalOpen(true);
+                        }}
+                        disabled={cycleLoading || cycleActionLoading}
+                        style={{
+                          background: '#F59E0B',
+                          color: '#fff',
+                          border: 'none',
+                          borderRadius: '6px',
+                          padding: '7px 14px',
+                          fontSize: '0.82rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '6px'
+                        }}
+                      >
+                        <Star size={14} /> Set as Current Academic Year
+                      </button>
+                    )}
+                    <button
+                      onClick={openAddAyModal}
+                      disabled={cycleLoading || cycleActionLoading}
+                      style={{
+                        background: 'var(--primary)',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '6px',
+                        padding: '7px 14px',
+                        fontSize: '0.82rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <PlusCircle size={15} /> Add Academic Year
+                    </button>
+                  </div>
+                </div>
+
+                {/* Non-current warning notice if viewing older year */}
+                {!cycleData?.isCurrent && cycleData?.academicYear && (
+                  <div style={{
+                    padding: '12px 16px',
+                    background: '#F8FAFC',
+                    border: '1px solid #E2E8F0',
+                    borderRadius: '8px',
+                    marginBottom: '16px',
+                    fontSize: '0.82rem',
+                    color: 'var(--text-secondary)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px'
+                  }}>
+                    <History size={16} color="#64748B" />
+                    <span>
+                      Viewing Historical Academic Year (<strong>{cycleData.academicYear}</strong>). Associated marks sessions permanently retain their historical binding. Lifecycle changes should only be executed during authorized administrative reviews.
+                    </span>
+                  </div>
+                )}
+
                 {/* Configuration Notice if not fully active */}
                 {!cycleData?.configured && (
                   <div style={{
@@ -1051,39 +1712,72 @@ export default function AdminPage() {
                       </div>
                     </div>
 
-                    <div style={{
-                      background: 'var(--bg)',
-                      border: '1px solid var(--border-solid)',
-                      borderRadius: '8px',
-                      padding: '16px'
-                    }}>
-                      <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700, marginBottom: '6px' }}>
-                        Active Semester
-                      </div>
-                      <div style={{ fontSize: '1.25rem', fontWeight: 700, color: cycleData.configured ? 'var(--text-primary)' : '#D97706' }}>
-                        {cycleData.configured ? cycleData.semester : (cycleData.code === 'SEMESTER_UNRESOLVED' ? 'Unresolved' : cycleData.code === 'AMBIGUOUS_SEMESTER_STATE' ? 'Ambiguous' : 'Not Configured')}
-                      </div>
-                      <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                        {cycleData.configured ? 'Active Semester Window' : 'No Active Semester Cycle'}
-                      </div>
-                    </div>
+                    {(() => {
+                      const activeCycles = Array.isArray(cycleData?.cycles)
+                        ? cycleData.cycles.filter(c => {
+                            if (c.status !== 'ACTIVE') return false;
+                            const now = Date.now();
+                            if (c.reopening_starts_at && new Date(c.reopening_starts_at).getTime() > now) return false;
+                            if (c.reopening_expires_at && new Date(c.reopening_expires_at).getTime() <= now) return false;
+                            return true;
+                          })
+                        : [];
+                      const hasOddActive = activeCycles.some(c => (c.cycle_type || '').startsWith('ODD_'));
+                      const hasEvenActive = activeCycles.some(c => (c.cycle_type || '').startsWith('EVEN_'));
 
-                    <div style={{
-                      background: 'var(--bg)',
-                      border: '1px solid var(--border-solid)',
-                      borderRadius: '8px',
-                      padding: '16px'
-                    }}>
-                      <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700, marginBottom: '6px' }}>
-                        Assessment Cycle
-                      </div>
-                      <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                        {cycleData.assessmentCycle || 'Pending Activation'}
-                      </div>
-                      <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                        {cycleData.assessmentCycle ? 'Current Assessment Period' : 'No Active Cycle'}
-                      </div>
-                    </div>
+                      const isConfigured = (cycleData?.configured !== undefined)
+                        ? cycleData.configured
+                        : (activeCycles.length > 0 && !(hasOddActive && hasEvenActive));
+
+                      const semesterDisplay = cycleData?.semester || (
+                        hasOddActive && hasEvenActive ? 'Ambiguous' :
+                        hasOddActive ? 'ODD SEM' :
+                        hasEvenActive ? 'EVEN SEM' :
+                        (cycleData?.code === 'SEMESTER_UNRESOLVED' ? 'Unresolved' : 'Not Configured')
+                      );
+
+                      const assessmentCycleDisplay = cycleData?.assessmentCycle || (
+                        activeCycles.length > 0 ? activeCycles.map(c => c.name).join(', ') : 'Pending Activation'
+                      );
+
+                      return (
+                        <>
+                          <div style={{
+                            background: 'var(--bg)',
+                            border: '1px solid var(--border-solid)',
+                            borderRadius: '8px',
+                            padding: '16px'
+                          }}>
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700, marginBottom: '6px' }}>
+                              Active Semester
+                            </div>
+                            <div style={{ fontSize: '1.25rem', fontWeight: 700, color: isConfigured ? 'var(--text-primary)' : '#D97706' }}>
+                              {semesterDisplay}
+                            </div>
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                              {isConfigured ? 'Active Semester Window' : (hasOddActive && hasEvenActive ? 'Conflicting Active Cycles' : 'No Active Semester Cycle')}
+                            </div>
+                          </div>
+
+                          <div style={{
+                            background: 'var(--bg)',
+                            border: '1px solid var(--border-solid)',
+                            borderRadius: '8px',
+                            padding: '16px'
+                          }}>
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700, marginBottom: '6px' }}>
+                              Assessment Cycle
+                            </div>
+                            <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                              {assessmentCycleDisplay}
+                            </div>
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                              {activeCycles.length > 0 ? 'Current Assessment Period' : 'No Active Cycle'}
+                            </div>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -1097,43 +1791,8 @@ export default function AdminPage() {
                           <span style={{ padding: '2px 8px', borderRadius: '4px', background: 'rgba(99, 102, 241, 0.1)', color: '#4F46E5', fontSize: '0.78rem' }}>ODD SEM</span>
                           ODD Semester Assessment Cycles
                         </h4>
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '14px' }}>
-                          {cycleData.cycles.filter(c => c.cycle_type.startsWith('ODD_')).map(cycle => (
-                            <div key={cycle.id} style={{
-                              background: 'var(--bg)',
-                              border: '1px solid var(--border-solid)',
-                              borderRadius: '8px',
-                              padding: '16px',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: '10px'
-                            }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ fontWeight: 700, fontSize: '0.95rem', color: 'var(--text-primary)' }}>
-                                  {cycle.name}
-                                </span>
-                                <span style={{
-                                  fontSize: '0.72rem',
-                                  fontWeight: 700,
-                                  padding: '2px 8px',
-                                  borderRadius: '6px',
-                                  background: cycle.status === 'ACTIVE' ? '#D1FAE5' : cycle.status === 'LOCKED' ? '#F3E8FF' : '#EFF6FF',
-                                  color: cycle.status === 'ACTIVE' ? '#065F46' : cycle.status === 'LOCKED' ? '#6B21A8' : '#1D4ED8',
-                                  border: '1px solid var(--border-solid)'
-                                }}>
-                                  {cycle.status}
-                                </span>
-                              </div>
-                              <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '6px 12px', fontSize: '0.82rem' }}>
-                                <span style={{ color: 'var(--text-muted)' }}>Type:</span>
-                                <span style={{ fontWeight: 600, fontFamily: 'monospace' }}>{cycle.cycle_type}</span>
-                                <span style={{ color: 'var(--text-muted)' }}>Deadline:</span>
-                                <span style={{ fontWeight: 600 }}>{cycle.marks_entry_deadline ? new Date(cycle.marks_entry_deadline).toLocaleString('en-IN') : 'Not Set'}</span>
-                                <span style={{ color: 'var(--text-muted)' }}>Cycle ID:</span>
-                                <span style={{ fontWeight: 600, fontFamily: 'monospace' }}>{cycle.id}</span>
-                              </div>
-                            </div>
-                          ))}
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '14px' }}>
+                          {cycleData.cycles.filter(c => c.cycle_type.startsWith('ODD_')).map(renderCycleCard)}
                         </div>
                       </div>
                     )}
@@ -1145,62 +1804,151 @@ export default function AdminPage() {
                           <span style={{ padding: '2px 8px', borderRadius: '4px', background: 'rgba(16, 185, 129, 0.1)', color: '#059669', fontSize: '0.78rem' }}>EVEN SEM</span>
                           EVEN Semester Assessment Cycles
                         </h4>
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '14px' }}>
-                          {cycleData.cycles.filter(c => c.cycle_type.startsWith('EVEN_')).map(cycle => (
-                            <div key={cycle.id} style={{
-                              background: 'var(--bg)',
-                              border: '1px solid var(--border-solid)',
-                              borderRadius: '8px',
-                              padding: '16px',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: '10px'
-                            }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ fontWeight: 700, fontSize: '0.95rem', color: 'var(--text-primary)' }}>
-                                  {cycle.name}
-                                </span>
-                                <span style={{
-                                  fontSize: '0.72rem',
-                                  fontWeight: 700,
-                                  padding: '2px 8px',
-                                  borderRadius: '6px',
-                                  background: cycle.status === 'ACTIVE' ? '#D1FAE5' : cycle.status === 'LOCKED' ? '#F3E8FF' : '#EFF6FF',
-                                  color: cycle.status === 'ACTIVE' ? '#065F46' : cycle.status === 'LOCKED' ? '#6B21A8' : '#1D4ED8',
-                                  border: '1px solid var(--border-solid)'
-                                }}>
-                                  {cycle.status}
-                                </span>
-                              </div>
-                              <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '6px 12px', fontSize: '0.82rem' }}>
-                                <span style={{ color: 'var(--text-muted)' }}>Type:</span>
-                                <span style={{ fontWeight: 600, fontFamily: 'monospace' }}>{cycle.cycle_type}</span>
-                                <span style={{ color: 'var(--text-muted)' }}>Deadline:</span>
-                                <span style={{ fontWeight: 600 }}>{cycle.marks_entry_deadline ? new Date(cycle.marks_entry_deadline).toLocaleString('en-IN') : 'Not Set'}</span>
-                                <span style={{ color: 'var(--text-muted)' }}>Cycle ID:</span>
-                                <span style={{ fontWeight: 600, fontFamily: 'monospace' }}>{cycle.id}</span>
-                              </div>
-                            </div>
-                          ))}
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '14px' }}>
+                          {cycleData.cycles.filter(c => c.cycle_type.startsWith('EVEN_')).map(renderCycleCard)}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Exceptional Reopening Audit Trail */}
+                    {Array.isArray(cycleData?.reopeningEvents) && cycleData.reopeningEvents.length > 0 && (
+                      <div style={{ marginTop: '28px', marginBottom: '24px' }}>
+                        <h4 style={{ margin: '0 0 12px', fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <History size={16} /> Exceptional Reopening Audit Trail ({cycleData.reopeningEvents.length})
+                        </h4>
+                        <div style={{ overflowX: 'auto', background: 'var(--bg)', borderRadius: '8px', border: '1px solid var(--border-solid)' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+                            <thead>
+                              <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border-solid)', background: 'var(--surface)' }}>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Cycle</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Previous Status</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Reopened At</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Expires At</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Authorized By</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Reason</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {cycleData.reopeningEvents.map(event => {
+                                const isExpired = new Date(event.expires_at).getTime() < Date.now();
+                                return (
+                                  <tr key={event.id} style={{ borderBottom: '1px solid var(--border-solid)' }}>
+                                    <td style={{ padding: '10px 12px', fontWeight: 600 }}>{event.cycle_name || `Cycle #${event.cycle_id}`}</td>
+                                    <td style={{ padding: '10px 12px' }}>
+                                      <span style={{ padding: '2px 6px', borderRadius: '4px', background: '#F3E8FF', color: '#6B21A8', fontWeight: 600, fontSize: '0.74rem' }}>
+                                        {event.previous_status}
+                                      </span>
+                                    </td>
+                                    <td style={{ padding: '10px 12px', color: 'var(--text-secondary)' }}>
+                                      {new Date(event.reopened_at).toLocaleString('en-IN')}
+                                    </td>
+                                    <td style={{ padding: '10px 12px', color: isExpired ? '#DC2626' : '#059669', fontWeight: 600 }}>
+                                      {new Date(event.expires_at).toLocaleString('en-IN')}
+                                    </td>
+                                    <td style={{ padding: '10px 12px' }}>
+                                      {event.admin_name || (event.admin_id ? `Admin #${event.admin_id}` : (event.reopened_by ? `Admin #${event.reopened_by}` : 'Administrator'))}
+                                    </td>
+                                    <td style={{ padding: '10px 12px', color: 'var(--text-primary)', maxWidth: '300px' }}>{event.reason}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Exceptional Sequence Overrides Audit Trail */}
+                    {Array.isArray(cycleData?.sequenceOverrides) && cycleData.sequenceOverrides.length > 0 && (
+                      <div style={{ marginTop: '28px', marginBottom: '24px' }}>
+                        <h4 style={{ margin: '0 0 12px', fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <Shield size={16} color="#DC2626" /> Exceptional Sequence Overrides Audit Trail ({cycleData.sequenceOverrides.length})
+                        </h4>
+                        <div style={{ overflowX: 'auto', background: 'var(--bg)', borderRadius: '8px', border: '1px solid var(--border-solid)' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+                            <thead>
+                              <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border-solid)', background: 'var(--surface)' }}>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Cycle</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Action</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Unmet Prerequisite</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Authorized By</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Date &amp; Time</th>
+                                <th style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>Reason</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {cycleData.sequenceOverrides.map(ovr => (
+                                <tr key={ovr.id} style={{ borderBottom: '1px solid var(--border-solid)' }}>
+                                  <td style={{ padding: '10px 12px', fontWeight: 600 }}>{ovr.cycleName || `Cycle #${ovr.cycleId}`}</td>
+                                  <td style={{ padding: '10px 12px' }}>
+                                    <span style={{ padding: '2px 6px', borderRadius: '4px', background: '#FEF2F2', color: '#991B1B', fontWeight: 700, fontSize: '0.74rem', border: '1px solid #FCA5A5' }}>
+                                      OVERRIDE: {ovr.targetStatus || 'ACTIVE'}
+                                    </span>
+                                  </td>
+                                  <td style={{ padding: '10px 12px', maxWidth: '240px', color: '#B45309' }}>
+                                    {ovr.unmetPrerequisite || '-'}
+                                  </td>
+                                  <td style={{ padding: '10px 12px' }}>
+                                    {ovr.adminName || (ovr.adminId ? `Admin #${ovr.adminId}` : 'Administrator')}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', whiteSpace: 'nowrap' }}>
+                                    {ovr.createdAt || ovr.timestamp ? new Date(ovr.createdAt || ovr.timestamp).toLocaleString('en-IN') : '-'}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', maxWidth: '280px', fontStyle: 'italic' }}>
+                                    "{ovr.reason}"
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
                         </div>
                       </div>
                     )}
                   </>
                 ) : (
                   <div style={{
-                    padding: '24px',
+                    padding: '36px 20px',
                     textAlign: 'center',
-                    color: 'var(--text-muted)',
                     background: 'var(--bg)',
                     borderRadius: '8px',
-                    border: '1px solid var(--border-solid)',
-                    marginBottom: '20px'
+                    border: '1px dashed var(--border-solid)',
+                    marginBottom: '20px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: '12px'
                   }}>
-                    No assessment cycles have been loaded from the database.
+                    <Calendar size={32} color="var(--text-muted)" />
+                    <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '0.95rem' }}>
+                      No assessment cycles found for Academic Year '{cycleData?.academicYear || 'Selected'}'.
+                    </div>
+                    <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', maxWidth: '420px' }}>
+                      Generate the standard 4 institutional cycles (ODD IA1, ODD IA2, EVEN IA1, EVEN IA2) to enable assessment scheduling and marks entry.
+                    </div>
+                    <button
+                      onClick={handleGenerateCyclesForSelectedAy}
+                      disabled={cycleLoading || cycleActionLoading}
+                      style={{
+                        background: 'var(--primary)',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '6px',
+                        padding: '8px 18px',
+                        fontSize: '0.85rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        marginTop: '4px'
+                      }}
+                    >
+                      <PlusCircle size={15} /> Generate Four Assessment Cycles
+                    </button>
                   </div>
                 )}
 
-                {/* Read-Only Informational Alert */}
+                {/* Institutional Lifecycle Notice */}
                 <div style={{
                   padding: '14px 16px',
                   background: 'var(--bg)',
@@ -1212,7 +1960,7 @@ export default function AdminPage() {
                 }}>
                   <AlertCircle size={20} color="var(--primary)" style={{ flexShrink: 0, marginTop: '2px' }} />
                   <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                    <strong style={{ color: 'var(--text-primary)' }}>Read-Only Administration View:</strong> Assessment cycle configurations, statuses, and independent deadlines are dynamically retrieved from the system. Interactive status transitions (activation, freezing) and independent deadline modifications will be enabled after backend enforcement is validated in subsequent phases.
+                    <strong style={{ color: 'var(--text-primary)' }}>Institutional Assessment Lifecycle:</strong> Assessment cycle transitions (Activate, Complete, Lock) are strictly validated server-side. Exceptional cycle reopenings require administrative confirmation, custom schedule specification, minimum 15-character justification, and are recorded to an immutable audit trail.
                   </div>
                 </div>
               </div>
@@ -1400,6 +2148,834 @@ export default function AdminPage() {
                 }}
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Exceptional Reopening Modal */}
+      {reopenModalCycle && (() => {
+        const durationInfo = getReopenDurationInfo();
+        const isDurationValid = Boolean(durationInfo && durationInfo.isValid);
+
+        return (
+          <div style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            background: 'rgba(0,0,0,0.5)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            padding: '20px'
+          }}>
+            <div style={{
+              background: 'var(--surface)',
+              borderRadius: '12px',
+              border: '1px solid var(--border-solid)',
+              width: '100%',
+              maxWidth: '560px',
+              boxShadow: 'var(--shadow-lg)',
+              overflow: 'hidden'
+            }}>
+              <div style={{
+                padding: '16px 20px',
+                borderBottom: '1px solid var(--border-solid)',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center'
+              }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                    Exceptional Academic Cycle Reopening
+                  </h3>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                    {reopenModalCycle.name} ({reopenModalCycle.cycle_type})
+                  </div>
+                </div>
+                <button
+                  onClick={closeReopenModal}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: 'var(--text-secondary)' }}
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px', maxHeight: '75vh', overflowY: 'auto' }}>
+                <div style={{
+                  padding: '12px 14px',
+                  background: '#FFFBEB',
+                  border: '1px solid #FCD34D',
+                  borderRadius: '8px',
+                  fontSize: '0.83rem',
+                  color: '#92400E',
+                  lineHeight: 1.5
+                }}>
+                  <strong>Warning:</strong> Reopening grants an institutional modification window for completed or locked cycles. All subsequent marks edits will be audited. The cycle will strictly re-lock on expiry unless completed or locked manually.
+                </div>
+
+                {/* Schedule Pickers: Start & Expiry */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+                  <div style={{ background: 'var(--bg)', padding: '12px', borderRadius: '8px', border: '1px solid var(--border-solid)' }}>
+                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '8px' }}>
+                      Reopening Start Schedule
+                    </label>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <div>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Date:</span>
+                        <input
+                          type="date"
+                          value={reopenStartDate}
+                          onChange={e => setReopenStartDate(e.target.value)}
+                          style={{
+                            width: '100%',
+                            padding: '6px 8px',
+                            borderRadius: '5px',
+                            border: '1px solid var(--border-solid)',
+                            background: 'var(--surface)',
+                            color: 'var(--text-primary)',
+                            fontSize: '0.82rem',
+                            boxSizing: 'border-box'
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Time:</span>
+                        <input
+                          type="time"
+                          value={reopenStartTime}
+                          onChange={e => setReopenStartTime(e.target.value)}
+                          style={{
+                            width: '100%',
+                            padding: '6px 8px',
+                            borderRadius: '5px',
+                            border: '1px solid var(--border-solid)',
+                            background: 'var(--surface)',
+                            color: 'var(--text-primary)',
+                            fontSize: '0.82rem',
+                            boxSizing: 'border-box'
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ background: 'var(--bg)', padding: '12px', borderRadius: '8px', border: '1px solid var(--border-solid)' }}>
+                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '8px' }}>
+                      Reopening Expiry Schedule
+                    </label>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <div>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Date:</span>
+                        <input
+                          type="date"
+                          value={reopenEndDate}
+                          onChange={e => setReopenEndDate(e.target.value)}
+                          style={{
+                            width: '100%',
+                            padding: '6px 8px',
+                            borderRadius: '5px',
+                            border: '1px solid var(--border-solid)',
+                            background: 'var(--surface)',
+                            color: 'var(--text-primary)',
+                            fontSize: '0.82rem',
+                            boxSizing: 'border-box'
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Time:</span>
+                        <input
+                          type="time"
+                          value={reopenEndTime}
+                          onChange={e => setReopenEndTime(e.target.value)}
+                          style={{
+                            width: '100%',
+                            padding: '6px 8px',
+                            borderRadius: '5px',
+                            border: '1px solid var(--border-solid)',
+                            background: 'var(--surface)',
+                            color: 'var(--text-primary)',
+                            fontSize: '0.82rem',
+                            boxSizing: 'border-box'
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Duration / Validation Message */}
+                {durationInfo && (
+                  <div style={{
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    fontSize: '0.8rem',
+                    background: durationInfo.isValid ? '#EFF6FF' : '#FEE2E2',
+                    border: `1px solid ${durationInfo.isValid ? '#93C5FD' : '#FCA5A5'}`,
+                    color: durationInfo.isValid ? '#1E40AF' : '#991B1B',
+                    lineHeight: 1.4
+                  }}>
+                    {durationInfo.isValid ? (
+                      <div>
+                        <strong>Authorized Duration:</strong> {durationInfo.durationStr} ({durationInfo.totalHours} hrs)
+                        <div style={{ fontSize: '0.74rem', color: '#3B82F6', marginTop: '2px' }}>
+                          Window: {durationInfo.start.toLocaleString('en-IN')} → {durationInfo.end.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                    ) : (
+                      <div>⚠️ {durationInfo.error}</div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '6px', color: 'var(--text-primary)' }}>
+                    Mandatory Justification (minimum 15 characters):
+                  </label>
+                  <textarea
+                    value={reopenReason}
+                    onChange={e => setReopenReason(e.target.value)}
+                    placeholder="Provide explicit administrative justification for reopening this cycle..."
+                    rows={3}
+                    style={{
+                      width: '100%',
+                      padding: '10px 12px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--border-solid)',
+                      background: 'var(--bg)',
+                      color: 'var(--text-primary)',
+                      fontSize: '0.88rem',
+                      boxSizing: 'border-box',
+                      outline: 'none',
+                      resize: 'vertical'
+                    }}
+                  />
+                  <div style={{
+                    fontSize: '0.75rem',
+                    marginTop: '4px',
+                    color: reopenReason.trim().length >= 15 ? '#10B981' : '#DC2626',
+                    textAlign: 'right'
+                  }}>
+                    {reopenReason.trim().length} / 15 characters minimum
+                  </div>
+                </div>
+
+                <label style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  fontSize: '0.85rem',
+                  color: 'var(--text-primary)',
+                  cursor: 'pointer'
+                }}>
+                  <input
+                    type="checkbox"
+                    checked={reopenConfirm}
+                    onChange={e => setReopenConfirm(e.target.checked)}
+                    style={{ width: '16px', height: '16px', cursor: 'pointer' }}
+                  />
+                  <span>I confirm the requirement for exceptional institutional cycle reopening with the specified schedule.</span>
+                </label>
+              </div>
+
+              <div style={{
+                padding: '14px 20px',
+                borderTop: '1px solid var(--border-solid)',
+                display: 'flex',
+                justifyContent: 'flex-end',
+                gap: '10px'
+              }}>
+                <button
+                  onClick={closeReopenModal}
+                  disabled={reopenSubmitting}
+                  style={{
+                    background: 'var(--surface-hover)',
+                    border: '1px solid var(--border-solid)',
+                    color: 'var(--text-primary)',
+                    padding: '8px 16px',
+                    borderRadius: '6px',
+                    cursor: reopenSubmitting ? 'not-allowed' : 'pointer',
+                    fontWeight: 600,
+                    fontSize: '0.85rem'
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleReopenSubmit}
+                  disabled={reopenSubmitting || !isDurationValid || reopenReason.trim().length < 15 || !reopenConfirm}
+                  style={{
+                    background: (isDurationValid && reopenReason.trim().length >= 15 && reopenConfirm && !reopenSubmitting) ? '#4F46E5' : 'var(--text-muted)',
+                    color: '#fff',
+                    border: 'none',
+                    padding: '8px 16px',
+                    borderRadius: '6px',
+                    cursor: (isDurationValid && reopenReason.trim().length >= 15 && reopenConfirm && !reopenSubmitting) ? 'pointer' : 'not-allowed',
+                    fontWeight: 600,
+                    fontSize: '0.85rem',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px'
+                  }}
+                >
+                  {reopenSubmitting ? <Loader size={14} className="spinner" /> : <Lock size={14} />}
+                  Confirm & Reopen Cycle
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── ADD ACADEMIC YEAR MODAL ───────────────────────── */}
+      {ayModalOpen && (
+        <div style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          background: 'rgba(0,0,0,0.5)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 1000,
+          padding: '20px'
+        }}>
+          <div style={{
+            background: 'var(--surface)',
+            borderRadius: '12px',
+            border: '1px solid var(--border-solid)',
+            width: '100%',
+            maxWidth: '560px',
+            boxShadow: 'var(--shadow-lg)',
+            overflow: 'hidden'
+          }}>
+            <div style={{
+              padding: '16px 20px',
+              borderBottom: '1px solid var(--border-solid)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Calendar size={18} color="var(--primary)" /> Add Academic Year
+                </h3>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                  Create a new academic session and optionally generate the four assessment cycles.
+                </div>
+              </div>
+              <button
+                onClick={() => setAyModalOpen(false)}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: 'var(--text-secondary)' }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px', maxHeight: '75vh', overflowY: 'auto' }}>
+              {/* Year Configuration Grid */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '6px' }}>
+                    Start Year (e.g. 2027)
+                  </label>
+                  <input
+                    type="number"
+                    min="2020"
+                    max="2100"
+                    value={ayStartYear}
+                    onChange={(e) => {
+                      const y = parseInt(e.target.value, 10);
+                      setAyStartYear(y);
+                    }}
+                    style={{
+                      width: '100%',
+                      padding: '8px 12px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--border-solid)',
+                      background: 'var(--bg)',
+                      color: 'var(--text-primary)',
+                      fontSize: '0.9rem',
+                      fontWeight: 600
+                    }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '6px' }}>
+                    End Year (Auto: Start + 1)
+                  </label>
+                  <input
+                    type="number"
+                    disabled
+                    value={!isNaN(ayStartYear) ? ayStartYear + 1 : ''}
+                    style={{
+                      width: '100%',
+                      padding: '8px 12px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--border-solid)',
+                      background: 'var(--surface-hover)',
+                      color: 'var(--text-muted)',
+                      fontSize: '0.9rem',
+                      fontWeight: 600,
+                      cursor: 'not-allowed'
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Generated Label Preview */}
+              <div style={{
+                padding: '12px 14px',
+                background: 'var(--bg)',
+                borderRadius: '8px',
+                border: '1px solid var(--border-solid)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between'
+              }}>
+                <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Generated Academic Year Label:</span>
+                <span style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--primary)' }}>
+                  {!isNaN(ayStartYear) ? `${ayStartYear}–${ayStartYear + 1}` : '—'}
+                </span>
+              </div>
+
+              {/* Generate Four Cycles Checkbox & Review */}
+              <div style={{
+                padding: '14px',
+                borderRadius: '8px',
+                background: 'var(--bg)',
+                border: '1px solid var(--border-solid)'
+              }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 600, fontSize: '0.88rem', color: 'var(--text-primary)' }}>
+                  <input
+                    type="checkbox"
+                    checked={ayGenerateCycles}
+                    onChange={(e) => setAyGenerateCycles(e.target.checked)}
+                    style={{ width: '16px', height: '16px', accentColor: 'var(--primary)', cursor: 'pointer' }}
+                  />
+                  <span>Generate Four Assessment Cycles</span>
+                </label>
+
+                {ayGenerateCycles && (
+                  <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700 }}>
+                      Cycles Review (Initial Status: PLANNED):
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '0.82rem' }}>
+                      <div style={{ padding: '6px 10px', background: 'var(--surface)', borderRadius: '6px', border: '1px solid var(--border-solid)' }}>
+                        <strong>ODD IA1</strong> (ODD_INTERNAL_1)
+                      </div>
+                      <div style={{ padding: '6px 10px', background: 'var(--surface)', borderRadius: '6px', border: '1px solid var(--border-solid)' }}>
+                        <strong>ODD IA2</strong> (ODD_INTERNAL_2)
+                      </div>
+                      <div style={{ padding: '6px 10px', background: 'var(--surface)', borderRadius: '6px', border: '1px solid var(--border-solid)' }}>
+                        <strong>EVEN IA1</strong> (EVEN_INTERNAL_1)
+                      </div>
+                      <div style={{ padding: '6px 10px', background: 'var(--surface)', borderRadius: '6px', border: '1px solid var(--border-solid)' }}>
+                        <strong>EVEN IA2</strong> (EVEN_INTERNAL_2)
+                      </div>
+                    </div>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                      ℹ️ Newly generated cycles are created in PLANNED status. They are not activated automatically.
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div style={{
+              padding: '16px 20px',
+              borderTop: '1px solid var(--border-solid)',
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: '10px'
+            }}>
+              <button
+                onClick={() => setAyModalOpen(false)}
+                disabled={aySubmitting}
+                style={{
+                  background: 'var(--surface-hover)',
+                  border: '1px solid var(--border-solid)',
+                  color: 'var(--text-primary)',
+                  padding: '8px 16px',
+                  borderRadius: '6px',
+                  cursor: aySubmitting ? 'not-allowed' : 'pointer',
+                  fontWeight: 600,
+                  fontSize: '0.85rem'
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateAySubmit}
+                disabled={aySubmitting || isNaN(ayStartYear)}
+                style={{
+                  background: 'var(--primary)',
+                  color: '#fff',
+                  border: 'none',
+                  padding: '8px 18px',
+                  borderRadius: '6px',
+                  cursor: aySubmitting ? 'not-allowed' : 'pointer',
+                  fontWeight: 600,
+                  fontSize: '0.85rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                {aySubmitting ? <Loader size={14} className="spinner" /> : <PlusCircle size={14} />}
+                Confirm & Create Academic Year
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── SET CURRENT ACADEMIC YEAR MODAL ────────────────── */}
+      {switchAyModalOpen && (
+        <div style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          background: 'rgba(0,0,0,0.5)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 1000,
+          padding: '20px'
+        }}>
+          <div style={{
+            background: 'var(--surface)',
+            borderRadius: '12px',
+            border: '1px solid var(--border-solid)',
+            width: '100%',
+            maxWidth: '520px',
+            boxShadow: 'var(--shadow-lg)',
+            overflow: 'hidden'
+          }}>
+            <div style={{
+              padding: '16px 20px',
+              borderBottom: '1px solid var(--border-solid)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Star size={18} color="#F59E0B" /> Designate Current Academic Year
+                </h3>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                  Target: {academicYears.find(y => y.id === selectedAyId)?.code}
+                </div>
+              </div>
+              <button
+                onClick={() => setSwitchAyModalOpen(false)}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: 'var(--text-secondary)' }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              {(() => {
+                const currentYear = academicYears.find(y => y.isCurrent);
+                const hasActive = currentYear && Number(currentYear.activeCycleCount) > 0;
+                return hasActive ? (
+                  <div style={{
+                    padding: '14px 16px',
+                    borderRadius: '8px',
+                    background: '#FEF2F2',
+                    border: '1px solid #FCA5A5',
+                    color: '#991B1B',
+                    fontSize: '0.85rem'
+                  }}>
+                    <div style={{ fontWeight: 700, marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <AlertCircle size={16} color="#DC2626" /> Active Cycle Warning
+                    </div>
+                    <div>
+                      Currently active Academic Year <strong>{currentYear?.code}</strong> contains active assessment cycles.
+                      Academic years must not be switched while a cycle is active.
+                    </div>
+                    <div style={{ marginTop: '8px', fontWeight: 600 }}>
+                      To proceed, provide an exceptional administrative override justification (min 15 characters):
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={switchOverrideReason}
+                      onChange={(e) => setSwitchOverrideReason(e.target.value)}
+                      placeholder="Enter mandatory justification for exceptional academic year switch..."
+                      style={{
+                        width: '100%',
+                        marginTop: '8px',
+                        padding: '8px',
+                        borderRadius: '6px',
+                        border: '1px solid #FCA5A5',
+                        background: '#fff',
+                        fontSize: '0.82rem',
+                        color: 'var(--text-primary)'
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <div style={{
+                    padding: '14px 16px',
+                    borderRadius: '8px',
+                    background: '#ECFDF5',
+                    border: '1px solid #A7F3D0',
+                    color: '#065F46',
+                    fontSize: '0.85rem'
+                  }}>
+                    <div style={{ fontWeight: 700, marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <CheckCircle2 size={16} color="#059669" /> Safe Academic Year Transition
+                    </div>
+                    <div>
+                      No cycles in the current academic year are active.
+                      Switching to <strong>{academicYears.find(y => y.id === selectedAyId)?.code}</strong> will designate it as the active academic year for student attendance, promotions, and marks entry.
+                    </div>
+                    <div style={{ marginTop: '6px', fontSize: '0.78rem', color: '#047857' }}>
+                      ℹ️ Existing marks sessions and historical years remain permanently preserved. No cycles will be automatically activated.
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div style={{
+              padding: '16px 20px',
+              borderTop: '1px solid var(--border-solid)',
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: '10px'
+            }}>
+              <button
+                onClick={() => setSwitchAyModalOpen(false)}
+                disabled={switchSubmitting}
+                style={{
+                  background: 'var(--surface-hover)',
+                  border: '1px solid var(--border-solid)',
+                  color: 'var(--text-primary)',
+                  padding: '8px 16px',
+                  borderRadius: '6px',
+                  cursor: switchSubmitting ? 'not-allowed' : 'pointer',
+                  fontWeight: 600,
+                  fontSize: '0.85rem'
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSwitchCurrentAySubmit}
+                disabled={switchSubmitting}
+                style={{
+                  background: '#F59E0B',
+                  color: '#fff',
+                  border: 'none',
+                  padding: '8px 18px',
+                  borderRadius: '6px',
+                  cursor: switchSubmitting ? 'not-allowed' : 'pointer',
+                  fontWeight: 600,
+                  fontSize: '0.85rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                {switchSubmitting ? <Loader size={14} className="spinner" /> : <Star size={14} />}
+                Confirm Designation
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── EXCEPTIONAL SEQUENCE OVERRIDE MODAL (ADMIN ONLY) ────────── */}
+      {overrideModalCycle && (
+        <div style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          background: 'rgba(0,0,0,0.6)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 1100,
+          padding: '20px'
+        }}>
+          <div style={{
+            background: 'var(--surface)',
+            borderRadius: '12px',
+            border: '2px solid #FCA5A5',
+            width: '100%',
+            maxWidth: '560px',
+            boxShadow: 'var(--shadow-lg)',
+            overflow: 'hidden'
+          }}>
+            <div style={{
+              padding: '16px 20px',
+              borderBottom: '1px solid var(--border-solid)',
+              background: '#FEF2F2',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: '#991B1B', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Shield size={18} color="#DC2626" /> Admin-Only Exceptional Sequence Override
+                </h3>
+                <div style={{ fontSize: '0.8rem', color: '#7F1D1D', marginTop: '2px' }}>
+                  Institutional Progression Restriction Exemption
+                </div>
+              </div>
+              <button
+                onClick={() => setOverrideModalCycle(null)}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: '#991B1B' }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px', maxHeight: '75vh', overflowY: 'auto' }}>
+              {/* Target Cycle Information */}
+              <div style={{ padding: '10px 14px', background: 'var(--bg)', borderRadius: '8px', border: '1px solid var(--border-solid)', display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: '0.84rem' }}>
+                <span style={{ color: 'var(--text-muted)' }}>Target Cycle:</span>
+                <span style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{overrideModalCycle.name}</span>
+                <span style={{ color: 'var(--text-muted)' }}>Cycle Type:</span>
+                <span style={{ fontWeight: 600, fontFamily: 'monospace' }}>{overrideModalCycle.cycle_type}</span>
+                <span style={{ color: 'var(--text-muted)' }}>Academic Year:</span>
+                <span style={{ fontWeight: 600 }}>{cycleData?.academicYear || 'Current'}</span>
+              </div>
+
+              {/* Unmet Prerequisite Display */}
+              <div style={{
+                background: '#FEF2F2',
+                border: '1px solid #FCA5A5',
+                borderRadius: '8px',
+                padding: '12px 14px',
+                color: '#991B1B',
+                fontSize: '0.84rem'
+              }}>
+                <div style={{ fontWeight: 700, marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <AlertCircle size={16} color="#DC2626" /> Unmet Sequence Prerequisite
+                </div>
+                <div style={{ lineHeight: '1.45' }}>
+                  {overrideUnmetPrereq}
+                </div>
+              </div>
+
+              {/* Strict Isolation Notice */}
+              <div style={{
+                background: '#F8FAFC',
+                border: '1px solid #E2E8F0',
+                borderRadius: '8px',
+                padding: '12px 14px',
+                fontSize: '0.8rem',
+                color: 'var(--text-secondary)',
+                lineHeight: '1.45'
+              }}>
+                <strong style={{ color: 'var(--text-primary)' }}>Strict Data Protection Notice:</strong>
+                <ul style={{ margin: '6px 0 0', paddingLeft: '18px' }}>
+                  <li>This exception applies strictly to <strong>{overrideModalCycle.name}</strong>.</li>
+                  <li>Prerequisite cycles remain completely untouched (they will not be automatically completed or modified).</li>
+                  <li>Subsequent cycles and academic years will continue enforcing normal progression rules.</li>
+                  <li>An immutable audit log will record your identity, timestamp, and reason.</li>
+                </ul>
+              </div>
+
+              {/* Confirmation Checkbox */}
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', cursor: 'pointer', fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                <input
+                  type="checkbox"
+                  checked={overrideConfirm}
+                  onChange={(e) => setOverrideConfirm(e.target.checked)}
+                  style={{ marginTop: '2px', accentColor: '#DC2626', width: '16px', height: '16px', cursor: 'pointer' }}
+                />
+                <span>I confirm this administrative sequence override under authorized institutional justification.</span>
+              </label>
+
+              {/* Mandatory Justification Textarea */}
+              <div>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '4px' }}>
+                  Mandatory Administrative Justification (min 15 characters):
+                </label>
+                <textarea
+                  rows={3}
+                  value={overrideReason}
+                  onChange={(e) => setOverrideReason(e.target.value)}
+                  placeholder="State the institutional justification for overriding this sequence restriction..."
+                  style={{
+                    width: '100%',
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--border-solid)',
+                    background: 'var(--bg)',
+                    color: 'var(--text-primary)',
+                    fontSize: '0.84rem'
+                  }}
+                />
+                <div style={{
+                  fontSize: '0.75rem',
+                  color: overrideReason.trim().length >= 15 ? '#059669' : '#DC2626',
+                  marginTop: '4px',
+                  fontWeight: 600
+                }}>
+                  {overrideReason.trim().length} / 15 characters minimum
+                </div>
+              </div>
+            </div>
+
+            <div style={{
+              padding: '16px 20px',
+              borderTop: '1px solid var(--border-solid)',
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: '10px'
+            }}>
+              <button
+                onClick={() => setOverrideModalCycle(null)}
+                disabled={overrideSubmitting}
+                style={{
+                  background: 'var(--surface-hover)',
+                  border: '1px solid var(--border-solid)',
+                  color: 'var(--text-primary)',
+                  padding: '8px 16px',
+                  borderRadius: '6px',
+                  cursor: overrideSubmitting ? 'not-allowed' : 'pointer',
+                  fontWeight: 600,
+                  fontSize: '0.85rem'
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleOverrideSubmit}
+                disabled={overrideSubmitting || !overrideConfirm || overrideReason.trim().length < 15}
+                style={{
+                  background: (overrideConfirm && overrideReason.trim().length >= 15) ? '#DC2626' : '#9CA3AF',
+                  color: '#fff',
+                  border: 'none',
+                  padding: '8px 18px',
+                  borderRadius: '6px',
+                  cursor: (overrideConfirm && overrideReason.trim().length >= 15 && !overrideSubmitting) ? 'pointer' : 'not-allowed',
+                  fontWeight: 600,
+                  fontSize: '0.85rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                {overrideSubmitting ? <Loader size={14} className="spinner" /> : <Shield size={14} />}
+                Confirm Exceptional Override
               </button>
             </div>
           </div>

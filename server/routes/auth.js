@@ -1,6 +1,7 @@
 import express from 'express';
 import crypto from 'crypto';
 import db from '../db.js';
+import { isStaffClassIncharge } from '../utils/coordinatorMatch.js';
 
 /**
  * Validates the server AUTH_SECRET configuration.
@@ -484,19 +485,10 @@ router.post('/login', async (req, res) => {
     `;
     const [teachingClasses] = await db.query(teachingClassesQuery, uniqueFacultyIds);
 
-    // Fetch all classes to perform normalized coordinator matching
+    // Fetch all classes to perform verified coordinator matching (consistent with stats & marks authorization)
     const [allClasses] = await db.execute('SELECT id, name, department, year_label, semester, batch, academic_year, class_coordinator, asst_coordinator FROM classes');
 
-    const normalize = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const sNorm = normalize(staff.name);
-    const shortNorm = normalize(staff.short_name);
-
-    const coordClasses = allClasses.filter(c => {
-      const cNorm = normalize(c.class_coordinator);
-      const aNorm = normalize(c.asst_coordinator);
-      return (cNorm && (sNorm.includes(cNorm) || cNorm.includes(sNorm) || (shortNorm && cNorm.includes(shortNorm)))) ||
-             (aNorm && (sNorm.includes(aNorm) || aNorm.includes(sNorm) || (shortNorm && aNorm.includes(shortNorm))));
-    });
+    const coordClasses = allClasses.filter(c => isStaffClassIncharge(c, staff));
 
     const isCoord = coordClasses.length > 0 || staff.class_role === 'Class Coordinator' || staff.role === 'class_coordinator';
     const primaryCoordClass = coordClasses.length > 0 ? coordClasses[0] : null;

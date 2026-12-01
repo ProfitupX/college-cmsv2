@@ -62,6 +62,7 @@ router.put('/:id', async (req, res) => {
 
     await conn.beginTransaction();
 
+    
     // 1. Fetch previous coordinator
     const [prevRows] = await conn.execute('SELECT class_coordinator, asst_coordinator FROM classes WHERE id = ?', [classId]);
     const oldCoord = prevRows[0]?.class_coordinator;
@@ -145,6 +146,36 @@ router.post('/:id/promote', async (req, res) => {
     const currentClass = rows[0];
 
     await conn.beginTransaction();
+
+    // Phase 2 Decision 3: Backend Class Promotion Barrier
+    // Block class promotion if any assessment cycle associated with this class is currently ACTIVE
+    try {
+      const semNum = parseInt(currentClass.semester, 10);
+      const parityLike = (semNum % 2 !== 0) ? 'ODD_%' : 'EVEN_%';
+      const [activeCycles] = await conn.execute(
+        `SELECT ac.id, ac.name, ac.cycle_type, ac.status, ay.code AS ay_code
+         FROM assessment_cycles ac
+         JOIN academic_years ay ON ay.id = ac.academic_year_id
+         WHERE ac.status = 'ACTIVE'
+           AND (
+             (ay.code = ? AND ac.cycle_type LIKE ?)
+             OR ay.is_current = 1
+           )`,
+        [currentClass.academic_year || '', parityLike]
+      );
+
+      if (activeCycles.length > 0) {
+        await conn.rollback();
+        return res.status(409).json({
+          error: `Cannot promote class '${currentClass.name || id}': Assessment cycle '${activeCycles[0].name}' (${activeCycles[0].cycle_type}) is currently ACTIVE. Please complete or lock the active cycle before class promotion.`,
+          code: 'ACTIVE_CYCLE_PROMOTION_BARRIER',
+          activeCycle: activeCycles[0]
+        });
+      }
+    } catch (cycleCheckErr) {
+      const isMissing = cycleCheckErr.code === 'ER_NO_SUCH_TABLE' || cycleCheckErr.errno === 1146;
+      if (!isMissing) throw cycleCheckErr;
+    }
 
     if (mode === 'new_class') {
       const targetId = newClassId || `CL_${Math.floor(Date.now() / 1000)}`;

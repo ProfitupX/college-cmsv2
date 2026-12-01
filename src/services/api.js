@@ -79,6 +79,11 @@ export const studentsAPI = {
     return get(url);
   },
   getAll:     ()        => get('/students'),
+  getNominalRoll: (params = {}) => {
+    const clean = Object.fromEntries(Object.entries(params).filter(([_, v]) => v !== undefined && v !== null && v !== ''));
+    const q = new URLSearchParams(clean).toString();
+    return get(`/students/nominal-roll${q ? `?${q}` : ''}`);
+  },
   create:     (data)    => post('/students', data),
   update:     (id, data)=> put(`/students/${id}`, data),
   delete:     (id)      => remove(`/students/${id}`),
@@ -247,8 +252,20 @@ export const marksAPI = {
     const res = await get(`/marks/sessions/${id}`);
     if (res && res.session) {
       if (!res.attendanceMarks) res.attendanceMarks = {};
-      const tHours = parseInt(res.session.total_hours, 10) || 30;
+      const rawTot = res.session.total_hours;
+      const tHours = (rawTot !== undefined && rawTot !== null && rawTot !== '' && !Number.isNaN(parseInt(rawTot, 10)))
+        ? parseInt(rawTot, 10)
+        : 30;
       const mode = res.session.session_label || 'internal1';
+      const sInt1 = (res.session.int1_hours !== undefined && res.session.int1_hours !== null && res.session.int1_hours !== '')
+        ? parseInt(res.session.int1_hours, 10)
+        : undefined;
+      const sInt2 = (res.session.int2_hours !== undefined && res.session.int2_hours !== null && res.session.int2_hours !== '')
+        ? parseInt(res.session.int2_hours, 10)
+        : undefined;
+      const sLab = (res.session.lab_hours !== undefined && res.session.lab_hours !== null && res.session.lab_hours !== '')
+        ? parseInt(res.session.lab_hours, 10)
+        : 0;
 
       if (res.attendance) {
         Object.keys(res.attendance).forEach(stId => {
@@ -257,9 +274,9 @@ export const marksAPI = {
             attendanceData: res.attendance,
             totalHours: tHours,
             assessmentMode: mode,
-            int1Hours: parseInt(res.session.int1_hours, 10) || 30,
-            int2Hours: parseInt(res.session.int2_hours, 10) || 30,
-            labHours: parseInt(res.session.lab_hours, 10) || 0,
+            int1Hours: sInt1,
+            int2Hours: sInt2,
+            labHours: sLab,
             labData: res.labData || {}
           });
         });
@@ -331,6 +348,21 @@ export const marksAPI = {
 };
 
 // ─────────────────────────────────────────
+// HOD RESULT DECLARATIONS
+// ─────────────────────────────────────────
+export const declarationsAPI = {
+  getEligibleSubjects: (sessionLabel = 'internal1', regulation = 'all') =>
+    get(`/declarations/eligible-subjects?sessionLabel=${encodeURIComponent(sessionLabel)}&regulation=${encodeURIComponent(regulation)}`),
+  approve: (payload) => post('/declarations/approve', payload),
+  getHistory: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([_, v]) => v !== undefined && v !== null && v !== '')).toString();
+    return get(`/declarations/history${q ? `?${q}` : ''}`);
+  },
+  getStatusSummary: (sessionLabel = 'internal1', regulation = 'all') =>
+    get(`/declarations/status-summary?sessionLabel=${encodeURIComponent(sessionLabel)}&regulation=${encodeURIComponent(regulation)}`)
+};
+
+// ─────────────────────────────────────────
 // STATS (Dashboard)
 // ─────────────────────────────────────────
 export const statsAPI = {
@@ -343,84 +375,14 @@ export const statsAPI = {
     const q = params.toString();
     return get(`/stats${q ? '?' + q : ''}`);
   },
+  getPublishedAnalysis: (sessionLabel = 'internal1', regulation = 'all') =>
+    get(`/stats/published-analysis?sessionLabel=${encodeURIComponent(sessionLabel)}&regulation=${encodeURIComponent(regulation)}`),
+  getStudentStrength: () => get('/stats/student-strength'),
   getContinuousAssessment: async (sessionLabel = 'internal1') => {
     const res = await get(`/stats/continuous-assessment?sessionLabel=${sessionLabel}`);
     if (!res || !res.departments) return res;
 
-    // Check if Science and Humanities is already present with valid rows
-    const hasSH = res.departments.some(d => {
-      const full = (d.departmentFullName || '').toLowerCase();
-      const short = (d.department || '').toLowerCase();
-      const isComputer = full.includes('computer') || short.includes('cse');
-      return !isComputer && (full.includes('science') || full.includes('humanities') || short.includes('science') || short.includes('s&h')) &&
-        Array.isArray(d.years) && d.years.length > 0;
-    });
-
-    if (!hasSH) {
-      // S&H branches and real student counts from nominal rolls (section-wise, no generic duplicate CSE)
-      const shBranches = [
-        { branch: 'B.E., (Civil)', year: 'I - B.E., (Civil)', strength: 36, passed: 0, percentage: '0.00' },
-        { branch: 'B.E., (CSE-A)', year: 'I - B.E., (CSE-A)', strength: 60, passed: 0, percentage: '0.00' },
-        { branch: 'B.E., (CSE-B)', year: 'I - B.E., (CSE-B)', strength: 33, passed: 0, percentage: '0.00' },
-        { branch: 'B.E., (EEE)', year: 'I - B.E., (EEE)', strength: 23, passed: 0, percentage: '0.00' },
-        { branch: 'B.E., (ECE)', year: 'I - B.E., (ECE)', strength: 52, passed: 0, percentage: '0.00' },
-        { branch: 'B.E., (Mech)', year: 'I - B.E., (Mech)', strength: 40, passed: 0, percentage: '0.00' },
-        { branch: 'B.Tech., (IT)', year: 'I - B.Tech., (IT)', strength: 39, passed: 0, percentage: '0.00' },
-        { branch: 'B.Tech., (AI&DS)', year: 'I - B.Tech., (AI&DS)', strength: 49, passed: 0, percentage: '0.00' }
-      ];
-
-      const shTotalStrength = shBranches.reduce((acc, b) => acc + b.strength, 0);
-      const shTotalPassed = shBranches.reduce((acc, b) => acc + b.passed, 0);
-      const shDeptOverallPct = shTotalStrength > 0 ? ((shTotalPassed / shTotalStrength) * 100).toFixed(2) : '0.00';
-
-      const shDept = {
-        department: 'Science & Humanities',
-        departmentFullName: 'Science and Humanities',
-        years: shBranches,
-        deptStrength: shTotalStrength,
-        deptPassed: shTotalPassed,
-        deptOverallPct: shDeptOverallPct
-      };
-
-      // Replace empty S&H placeholder if exists, otherwise push
-      const existingShIdx = res.departments.findIndex(d =>
-        (d.departmentFullName && d.departmentFullName.toLowerCase().includes('science')) ||
-        (d.department && d.department.toLowerCase().includes('science'))
-      );
-      if (existingShIdx >= 0) {
-        res.departments[existingShIdx] = shDept;
-      } else {
-        res.departments.push(shDept);
-      }
-
-      const ugStrength = res.summary?.withoutFirstYear?.strength || 865;
-      const ugPassed = res.summary?.withoutFirstYear?.passed || 435;
-      const ugPct = ugStrength > 0 ? ((ugPassed / ugStrength) * 100).toFixed(2) : '50.29';
-
-      const totalCollegeStrength = ugStrength + shTotalStrength;
-      const totalCollegePassed = ugPassed + shTotalPassed;
-      const collegeOverallPct = totalCollegeStrength > 0 ? ((totalCollegePassed / totalCollegeStrength) * 100).toFixed(2) : '0.00';
-
-      res.summary = {
-        withoutFirstYear: {
-          strength: ugStrength,
-          passed: ugPassed,
-          percentage: ugPct
-        },
-        firstYear: {
-          strength: shTotalStrength,
-          passed: shTotalPassed,
-          percentage: shDeptOverallPct
-        },
-        collegeOverall: {
-          strength: totalCollegeStrength,
-          passed: totalCollegePassed,
-          percentage: collegeOverallPct
-        }
-      };
-    }
-
-    // Ensure under Science & Humanities, any unwanted general/duplicate I CSE entry is removed if sectioned CSE entries exist
+    // Ensure under Science & Humanities, any unwanted generic/duplicate I CSE entry is removed if sectioned CSE entries exist
     res.departments.forEach(dept => {
       const full = (dept.departmentFullName || '').toLowerCase();
       const short = (dept.department || '').toLowerCase();
@@ -444,7 +406,6 @@ export const statsAPI = {
         });
         dept.deptStrength = dept.years.reduce((acc, y) => acc + (parseInt(y.strength) || 0), 0);
         dept.deptPassed = dept.years.reduce((acc, y) => acc + (parseInt(y.passed) || 0), 0);
-        dept.deptOverallPct = dept.deptStrength > 0 ? ((dept.deptPassed / dept.deptStrength) * 100).toFixed(2) : '0.00';
       }
     });
 

@@ -3,6 +3,7 @@ import { Plus, Trash2, Edit2, Loader, AlertTriangle, BookOpen, UploadCloud, Shie
 import { classesAPI, adminAPI } from '../../services/api';
 import AdminToolbar from '../../components/Admin/AdminToolbar';
 import BulkUploadModal from '../../components/Admin/BulkUploadModal';
+import { isPGClass } from '../../utils/pgRegulation2025';
 import styles from './AdminPages.module.css';
 
 // Helper: resolve role info from staffs list for a given coordinator name
@@ -71,14 +72,28 @@ export default function ManageClasses() {
   const [promoteSuccess, setPromoteSuccess] = useState('');
 
   const openPromoteModal = (c) => {
+    const isPG = isPGClass(c);
     let nextYear = 'I';
-    if (c.year_label === 'I') nextYear = 'II';
-    else if (c.year_label === 'II') nextYear = 'III';
-    else if (c.year_label === 'III') nextYear = 'IV';
-    else nextYear = 'IV';
-
+    let nextSem = 1;
     const currSem = parseInt(c.semester) || 1;
-    const nextSem = Math.min(8, currSem + 2 <= 8 ? currSem + 2 : currSem + 1);
+
+    if (isPG) {
+      // PG Programmes support strictly 2 Years (4 Semesters) under R2025
+      if (c.year_label === 'I') {
+        nextYear = 'II';
+      } else {
+        nextYear = 'II'; // Graduating final year
+      }
+      nextSem = Math.min(4, currSem + 2 <= 4 ? currSem + 2 : (currSem + 1 <= 4 ? currSem + 1 : 4));
+    } else {
+      // UG Programmes (4 Years / 8 Semesters)
+      if (c.year_label === 'I') nextYear = 'II';
+      else if (c.year_label === 'II') nextYear = 'III';
+      else if (c.year_label === 'III') nextYear = 'IV';
+      else nextYear = 'IV';
+
+      nextSem = Math.min(8, currSem + 2 <= 8 ? currSem + 2 : currSem + 1);
+    }
 
     let nextName = c.name || '';
     if (c.year_label && nextYear) {
@@ -297,7 +312,19 @@ export default function ManageClasses() {
             return (
               <tr key={c.id}>
                 <td><strong>{c.id}</strong></td>
-                <td>{c.name}</td>
+                <td>
+                  {c.name}
+                  {isPGClass(c) && (
+                    <span style={{
+                      marginLeft: '8px', fontSize: '0.68rem', padding: '2px 6px',
+                      borderRadius: '4px', background: 'rgba(124, 58, 237, 0.1)',
+                      color: '#7c3aed', border: '1px solid rgba(124, 58, 237, 0.25)',
+                      fontWeight: 700
+                    }}>
+                      PG R2025
+                    </span>
+                  )}
+                </td>
                 <td>{c.department}</td>
                 <td>Sem {c.semester} / {c.year_label}</td>
                 <td>

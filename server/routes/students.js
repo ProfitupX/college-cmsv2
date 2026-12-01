@@ -3,9 +3,19 @@ import db from '../db.js';
 import { verifyAuthToken } from './auth.js';
 import {
   canonicalizeDepartment,
+  resolveActingStaff,
+  getActiveDepartmentHod,
   getAuthoritativeSubjectDepartment,
-  isClassAuthorizedForHod
+  isClassAuthorizedForHod,
+  isPGClassEntity,
+  resolveClassOwningDepartment
 } from './marks.js';
+import { getPGProgrammeByClass } from '../../src/utils/academicProgrammes.js';
+import { resolveRegulationDetails } from '../../src/utils/regulationResolver.js';
+import {
+  resolveHodNominalStrengthAuthorization,
+  normalizeClassId
+} from '../utils/studentStrength.js';
 
 export { isClassAuthorizedForHod };
 
@@ -74,7 +84,7 @@ function isFacultyClassCoordinator(targetClass, staff) {
 // ─────────────────────────────────────────────────────────────
 // Mandatory Authentication Middleware for all /api/students routes
 // ─────────────────────────────────────────────────────────────
-router.use((req, res, next) => {
+router.use(async (req, res, next) => {
   const authHeader = req.headers['authorization'];
   if (!authHeader || typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({
@@ -90,12 +100,29 @@ router.use((req, res, next) => {
     });
   }
 
-  // Canonicalize legacy token IDs (e.g. S_CHITRA -> FAC002) for backwards-compatibility
-  if (verified.id === 'S_CHITRA') {
-    verified.id = 'FAC002';
+  // Enforce server-side staff lookup and password-fingerprint (pwf) validation
+  let staff;
+  try {
+    staff = await resolveActingStaff(db, verified.id, verified.pwf);
+  } catch (authErr) {
+    return res.status(authErr.status || 401).json({
+      error: authErr.message || 'Authentication required: Token fingerprint invalid.'
+    });
+  }
+  if (!staff) {
+    return res.status(403).json({
+      error: 'Unauthorized: User not found in staff registry.'
+    });
   }
 
-  req.authUser = verified;
+  req.actingStaff = staff;
+  req.authUser = {
+    ...verified,
+    id: staff.id,
+    role: staff.role,
+    department: staff.department,
+    name: staff.name
+  };
   next();
 });
 
@@ -138,7 +165,7 @@ router.get('/', async (req, res) => {
 
     // 3. Target Class Existence Check for HOD and Faculty/Staff
     const [classRows] = await db.execute(
-      'SELECT id, name, department, class_coordinator, asst_coordinator FROM classes WHERE id = ? LIMIT 1',
+      'SELECT id, name, department, year_label, class_coordinator, asst_coordinator FROM classes WHERE id = ? LIMIT 1',
       [cleanClassId]
     );
     if (classRows.length === 0) {
@@ -148,17 +175,20 @@ router.get('/', async (req, res) => {
     }
     const targetClass = classRows[0];
 
-    // 4. Department HOD Authorization
-    if (userRole === 'hod') {
-      let isAuthorized = false;
+    // Resolve staff record and authoritative active HOD appointment
+    const [staffRows] = await db.execute(
+      'SELECT id, name, short_name, class_role, department FROM staffs WHERE id = ? LIMIT 1',
+      [authUser.id]
+    );
+    const staffRecord = staffRows[0] || null;
+    const hodDept = staffRecord?.department || '';
+    const hodCanonical = canonicalizeDepartment(hodDept);
+    const activeDeptHod = hodCanonical ? await getActiveDepartmentHod(db, hodCanonical) : null;
+    const isAppointedHod = Boolean(staffRecord && activeDeptHod && String(staffRecord.id) === String(activeDeptHod.id));
 
-      const [staffRows] = await db.execute(
-        'SELECT id, name, short_name, class_role, department FROM staffs WHERE id = ? LIMIT 1',
-        [authUser.id]
-      );
-      const staffRecord = staffRows[0] || {};
-      const hodDept = staffRecord.department;
-      const hodCanonical = canonicalizeDepartment(hodDept);
+    // 4. Department HOD Authorization (Appointment-based; terminated HODs fall through to faculty scope)
+    if (isAppointedHod) {
+      let isAuthorized = false;
       const isCoordinator = isFacultyClassCoordinator(targetClass, staffRecord);
 
       if (subjectId) {
@@ -255,18 +285,13 @@ router.get('/', async (req, res) => {
       return res.json(rows);
     }
 
-    // 5. Faculty, Staff, and Class Coordinator Scoped Authorization
-    if (userRole === 'faculty' || userRole === 'staff' || userRole === 'class_coordinator') {
-      const [staffRows] = await db.execute(
-        'SELECT id, name, short_name, class_role, department FROM staffs WHERE id = ? LIMIT 1',
-        [authUser.id]
-      );
-      if (staffRows.length === 0) {
+    // 5. Faculty, Staff, Class Coordinator, and Terminated/Non-Appointed HOD Scoped Authorization
+    if (userRole === 'faculty' || userRole === 'staff' || userRole === 'class_coordinator' || userRole === 'hod') {
+      if (!staffRecord) {
         return res.status(403).json({
           error: 'Access denied: Staff member not found in staff registry.'
         });
       }
-      const staffRecord = staffRows[0];
       const isCoordinator = isFacultyClassCoordinator(targetClass, staffRecord);
 
       if (subjectId) {
@@ -426,6 +451,220 @@ router.delete('/:id', async (req, res) => {
   } catch (err) {
     console.error('DELETE /students error:', err);
     res.status(500).json({ error: 'Failed to delete student. They may have existing marks.' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET /api/students/nominal-roll
+// Role-scoped Nominal Roll Details (Principal, Vice Principal, Admin, Active HOD)
+// ─────────────────────────────────────────────────────────────
+router.get('/nominal-roll', async (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const userRole = String(authUser?.role || '').toLowerCase();
+    const isPrivileged = ['admin', 'principal', 'vice_principal'].includes(userRole);
+
+    let isAppointedHod = false;
+    let hodDept = '';
+    let hodCanonical = null;
+    if (!isPrivileged) {
+      const [staffRows] = await db.execute(
+        'SELECT * FROM staffs WHERE id = ? LIMIT 1',
+        [authUser.id]
+      );
+      const staffRecord = staffRows[0] || null;
+      const hodAuth = await resolveHodNominalStrengthAuthorization(db, staffRecord);
+      isAppointedHod = hodAuth.authorized;
+      hodDept = hodAuth.hodDept;
+      hodCanonical = hodAuth.hodCanonical;
+
+      if (!isAppointedHod) {
+        return res.status(403).json({
+          error: 'Access denied: Nominal Roll Details is restricted to Principal, Vice Principal, Admin, and active HODs.'
+        });
+      }
+    }
+
+    const reqDept = req.query.department ? String(req.query.department).trim() : 'all';
+    const reqClassId = req.query.classId ? String(req.query.classId).trim() : 'all';
+    const reqAy = req.query.academicYear ? String(req.query.academicYear).trim() : 'all';
+    const reqLevel = req.query.level ? String(req.query.level).trim().toLowerCase() : 'all';
+    const reqProg = req.query.programme ? String(req.query.programme).trim() : 'all';
+    const reqYear = req.query.yearLabel ? String(req.query.yearLabel).trim().toUpperCase() : 'all';
+    const reqSem = req.query.semester ? String(req.query.semester).trim() : 'all';
+    const reqSearch = req.query.search ? String(req.query.search).trim().toLowerCase() : '';
+
+    if (!isPrivileged && reqDept && reqDept !== 'all') {
+      const reqDeptCan = canonicalizeDepartment(reqDept);
+      if (!reqDeptCan || reqDeptCan !== hodCanonical) {
+        return res.status(403).json({
+          error: `Access denied: You may only view nominal rolls for ${hodCanonical || hodDept}.`
+        });
+      }
+    }
+
+    const [allClasses] = await db.execute(
+      `SELECT id, name, department, year_label, semester, section, academic_year, batch
+       FROM classes
+       ORDER BY FIELD(year_label, 'I', 'II', 'III', 'IV'), name ASC`
+    );
+
+    const authorizedClasses = (allClasses || []).filter(cls => {
+      if (isPrivileged) return true;
+      return isClassAuthorizedForHod(cls, hodDept);
+    });
+
+    if (!isPrivileged && reqClassId && reqClassId !== 'all') {
+      const hasClass = authorizedClasses.some(c => String(c.id) === reqClassId);
+      if (!hasClass) {
+        return res.status(403).json({
+          error: 'Access denied: Requested class does not belong to your authorized department.'
+        });
+      }
+    }
+
+    const enrichedClasses = authorizedClasses.map(cls => {
+      const isPG = isPGClassEntity(cls);
+      const pgProg = isPG ? getPGProgrammeByClass(cls) : null;
+      const regRes = resolveRegulationDetails({ classObj: cls, isPG });
+      const owningDept = resolveClassOwningDepartment(cls) || canonicalizeDepartment(cls.department) || cls.department;
+      const programmeName = isPG
+        ? (pgProg?.name || cls.name)
+        : (owningDept === 'Science and Humanities' ? `First Year UG (${cls.name})` : `B.E./B.Tech. ${owningDept}`);
+      return {
+        ...cls,
+        isPG,
+        programmeCode: pgProg?.code || (isPG ? 'PG' : 'UG'),
+        programmeName,
+        owningDepartment: owningDept,
+        regulation: regRes.regulation || null
+      };
+    });
+
+    const filteredClasses = enrichedClasses.filter(cls => {
+      if (isPrivileged && reqDept !== 'all') {
+        const reqDeptCan = canonicalizeDepartment(reqDept) || reqDept;
+        if (cls.owningDepartment !== reqDeptCan && cls.department !== reqDept) return false;
+      }
+      if (reqClassId !== 'all' && String(cls.id) !== reqClassId) return false;
+      if (reqAy !== 'all' && String(cls.academic_year || '') !== reqAy) return false;
+      if (reqLevel === 'ug' && cls.isPG) return false;
+      if (reqLevel === 'pg' && !cls.isPG) return false;
+      if (reqProg !== 'all' && cls.programmeCode !== reqProg && cls.programmeName !== reqProg) return false;
+      if (reqYear !== 'all' && String(cls.year_label || '').toUpperCase() !== reqYear) return false;
+      if (reqSem !== 'all' && String(cls.semester || '') !== reqSem) return false;
+      return true;
+    });
+
+    let studentsList = [];
+    let unmatchedClassCount = 0;
+    const unmatchedClassIds = new Set();
+    if (filteredClasses.length > 0) {
+      const classIds = filteredClasses.map(c => c.id);
+      const placeholders = classIds.map(() => '?').join(',');
+      let hasGenderColumn = false;
+      try {
+        const [genderCols] = await db.execute("SHOW COLUMNS FROM students LIKE 'gender'");
+        hasGenderColumn = Array.isArray(genderCols) && genderCols.length > 0;
+      } catch {
+        hasGenderColumn = false;
+      }
+      const studentSelectCols = hasGenderColumn
+        ? 'id, s_no, roll_no, name, gender, class_id'
+        : 'id, s_no, roll_no, name, class_id';
+      const [rawStudents] = await db.execute(
+        `SELECT ${studentSelectCols}
+         FROM students
+         WHERE class_id IN (${placeholders})
+         ORDER BY class_id ASC, s_no ASC, roll_no ASC`,
+        classIds
+      );
+      const clsById = new Map(filteredClasses.map(c => [normalizeClassId(c.id), c]));
+      studentsList = (rawStudents || []).map(st => {
+        const cls = clsById.get(normalizeClassId(st.class_id));
+        if (!cls) {
+          unmatchedClassCount += 1;
+          const rawCid = String(st.class_id || '').trim();
+          if (rawCid) unmatchedClassIds.add(rawCid);
+          return null;
+        }
+        const rawGender = st.gender !== undefined && st.gender !== null ? String(st.gender).trim() : '';
+        return {
+          id: st.id,
+          sNo: st.s_no,
+          registerNumber: st.roll_no || '',
+          name: st.name || '',
+          gender: rawGender || 'Not Available',
+          classId: cls.id,
+          className: cls.name,
+          department: cls.owningDepartment,
+          programme: cls.programmeName,
+          programmeCode: cls.programmeCode,
+          isPG: cls.isPG,
+          regulation: cls.regulation,
+          academicYear: cls.academic_year || null,
+          yearOfStudy: cls.year_label || null,
+          semester: cls.semester || null,
+          section: cls.section || null
+        };
+      }).filter(Boolean).filter(st => {
+        if (!reqSearch) return true;
+        return (
+          st.name.toLowerCase().includes(reqSearch) ||
+          st.registerNumber.toLowerCase().includes(reqSearch)
+        );
+      });
+    }
+    if (unmatchedClassCount > 0) {
+      console.warn(
+        `[NominalRoll Diagnostics] ${unmatchedClassCount} student record(s) had unmatched class_id(s): ${Array.from(unmatchedClassIds).join(', ')}`
+      );
+    }
+
+    const ugStudents = studentsList.filter(s => !s.isPG);
+    const pgStudents = studentsList.filter(s => s.isPG);
+
+    const groupCount = (list, keyFn) => {
+      const map = new Map();
+      for (const s of list) {
+        const k = keyFn(s);
+        map.set(k, (map.get(k) || 0) + 1);
+      }
+      return Array.from(map.entries()).map(([label, count]) => ({ label, count }));
+    };
+
+    res.json({
+      success: true,
+      scope: isPrivileged ? 'COLLEGE_WIDE' : 'DEPARTMENT_SCOPED',
+      authorizedDepartment: isPrivileged ? null : hodCanonical,
+      students: studentsList,
+      ugNominalRoll: ugStudents,
+      pgNominalRoll: pgStudents,
+      classes: filteredClasses,
+      filterOptions: {
+        academicYears: [...new Set(enrichedClasses.map(c => c.academic_year).filter(Boolean))],
+        departments: [...new Set(enrichedClasses.map(c => c.owningDepartment).filter(Boolean))],
+        programmes: [...new Set(enrichedClasses.map(c => c.programmeName).filter(Boolean))],
+        years: [...new Set(enrichedClasses.map(c => c.year_label).filter(Boolean))],
+        semesters: [...new Set(enrichedClasses.map(c => c.semester).filter(Boolean))].sort((a, b) => a - b)
+      },
+      strengthSummary: {
+        total: studentsList.length,
+        ugTotal: ugStudents.length,
+        pgTotal: pgStudents.length,
+        byDepartment: groupCount(studentsList, s => s.department || 'Unassigned'),
+        byProgramme: groupCount(studentsList, s => s.programme || 'Unassigned'),
+        byYear: groupCount(studentsList, s => `${s.isPG ? 'PG ' : 'UG '}Year ${s.yearOfStudy || '?'}`),
+        byClass: groupCount(studentsList, s => s.className || s.classId)
+      },
+      diagnostics: {
+        unmatchedClassCount,
+        unmatchedClassIds: Array.from(unmatchedClassIds)
+      }
+    });
+  } catch (err) {
+    console.error('GET /students/nominal-roll error:', err);
+    res.status(500).json({ error: 'Failed to load nominal roll details.' });
   }
 });
 

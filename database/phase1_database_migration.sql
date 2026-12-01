@@ -122,7 +122,8 @@ BEGIN
     FROM information_schema.PROCESSLIST
     WHERE (DB = 'college_cms_verify' OR DB IS NULL)
       AND ID <> CONNECTION_ID()
-      AND COMMAND <> 'Binlog Dump';
+      AND COMMAND NOT IN ('Binlog Dump', 'Daemon')
+      AND USER NOT IN ('event_scheduler', 'system user');
 
     IF v_active_clients > 0 THEN
         SIGNAL SQLSTATE '45000'

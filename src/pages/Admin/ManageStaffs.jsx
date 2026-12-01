@@ -47,7 +47,10 @@ export default function ManageStaffs() {
     role: 'faculty',
     employee_id: '',
     department: '',
+    effective_from: '',
+    appointment_notes: '',
   });
+  const [editingStaffMeta, setEditingStaffMeta] = useState(null);
 
   // Search & Filters
   const [search, setSearch] = useState('');
@@ -74,11 +77,34 @@ export default function ManageStaffs() {
     setSuccessMsg('');
 
     try {
+      if (formData.role === 'hod') {
+        if (!formData.department || formData.department === 'Other') {
+          setError('Please select a valid academic department for the HOD role.');
+          setSubmitting(false);
+          return;
+        }
+        const needsEffectiveDate =
+          !isEditing ||
+          editingStaffMeta?.originalRole !== 'hod' ||
+          editingStaffMeta?.originalDepartment !== formData.department ||
+          !editingStaffMeta?.activeHodAppointment;
+        if (needsEffectiveDate && !formData.effective_from) {
+          setError('An institutionally approved Effective Date is required for new or changed HOD appointments.');
+          setSubmitting(false);
+          return;
+        }
+      }
+
+      const payload = { ...formData };
+      if (isEditing && !payload.password) {
+        delete payload.password;
+      }
+
       if (isEditing) {
-        await adminAPI.updateCredential(formData.id, formData);
+        await adminAPI.updateCredential(formData.id, payload);
         setSuccessMsg(`Staff details for ${formData.name} updated successfully!`);
       } else {
-        await adminAPI.createCredential(formData);
+        await adminAPI.createCredential(payload);
         setSuccessMsg(`New staff account created for ${formData.name}!`);
       }
       setShowForm(false);
@@ -129,16 +155,26 @@ export default function ManageStaffs() {
   };
 
   const openEdit = (s) => {
+    const existingEff = s.active_hod_appointment?.effective_from
+      ? String(s.active_hod_appointment.effective_from).slice(0, 10)
+      : '';
     setFormData({
       id: s.id || '',
       name: s.name || '',
       short_name: s.short_name || '',
       designation: s.designation || '',
       email: s.email || '',
-      password: s.password || '',
+      password: '',
       role: s.role || 'faculty',
       employee_id: s.employee_id || '',
       department: s.department || '',
+      effective_from: existingEff,
+      appointment_notes: '',
+    });
+    setEditingStaffMeta({
+      originalRole: s.role || 'faculty',
+      originalDepartment: s.department || '',
+      activeHodAppointment: s.active_hod_appointment || null,
     });
     setIsEditing(true);
     setShowForm(true);
@@ -156,7 +192,10 @@ export default function ManageStaffs() {
       role: 'faculty',
       employee_id: '',
       department: '',
+      effective_from: '',
+      appointment_notes: '',
     });
+    setEditingStaffMeta(null);
     setIsEditing(false);
     setShowForm(true);
   };
@@ -306,11 +345,11 @@ export default function ManageStaffs() {
 
 
 
-                        <div>
+            <div>
               <label style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: 4, display: 'block' }}>Password</label>
               <input
-                type="text"
-                placeholder={isEditing ? 'Enter new password or leave current' : 'Password (e.g. faculty123)'}
+                type="password"
+                placeholder={isEditing ? 'Leave blank to keep current password' : 'Password (e.g. faculty123)'}
                 value={formData.password}
                 onChange={(e) => setFormData({ ...formData, password: e.target.value })}
               />
@@ -327,6 +366,41 @@ export default function ManageStaffs() {
                 <option value="admin">Administrator</option>
               </select>
             </div>
+
+            {formData.role === 'hod' && (
+              <>
+                <div>
+                  <label style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: 4, display: 'block' }}>
+                    HOD Appointment Effective Date
+                    {(!isEditing ||
+                      editingStaffMeta?.originalRole !== 'hod' ||
+                      editingStaffMeta?.originalDepartment !== formData.department ||
+                      !editingStaffMeta?.activeHodAppointment) && ' *'}
+                  </label>
+                  <input
+                    type="date"
+                    value={formData.effective_from || ''}
+                    onChange={(e) => setFormData({ ...formData, effective_from: e.target.value })}
+                  />
+                  {editingStaffMeta?.activeHodAppointment && (
+                    <small style={{ color: 'var(--text-muted)', display: 'block', marginTop: 2 }}>
+                      Active HOD ({editingStaffMeta.activeHodAppointment.department_code}) since {String(editingStaffMeta.activeHodAppointment.effective_from).slice(0, 10)}
+                    </small>
+                  )}
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: 4, display: 'block' }}>
+                    Appointment Notes (Optional)
+                  </label>
+                  <input
+                    placeholder="e.g. Official HOD appointment order ref"
+                    value={formData.appointment_notes || ''}
+                    onChange={(e) => setFormData({ ...formData, appointment_notes: e.target.value })}
+                  />
+                </div>
+              </>
+            )}
           </div>
 
           <div className={styles.formActions}>
@@ -410,29 +484,14 @@ export default function ManageStaffs() {
                         borderRadius: '4px',
                         fontSize: '0.85rem',
                         border: '1px solid var(--border-solid)',
-                        letterSpacing: hiddenPasswords[s.id] ? '2px' : 'normal',
+                        letterSpacing: '2px',
                       }}
                     >
-                      {hiddenPasswords[s.id] ? '••••••••' : (s.password || 'faculty123')}
+                      ••••••••
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => togglePasswordVisibility(s.id)}
-                      title={hiddenPasswords[s.id] ? 'Show password' : 'Hide password'}
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        cursor: 'pointer',
-                        color: 'var(--text-muted)',
-                        padding: '2px',
-                      }}
-                    >
-                      {hiddenPasswords[s.id] ? <Eye size={16} /> : <EyeOff size={16} />}
-                    </button>
                   </div>
                   {(() => {
-                    const isDefault = !s.password || s.password === 'faculty123';
-                    if (isDefault) {
+                    if (s.is_default_password) {
                       return (
                         <div style={{ marginTop: '2px' }}>
                           <span style={{ fontSize: '0.68rem', color: '#94a3b8', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
@@ -446,6 +505,15 @@ export default function ManageStaffs() {
                         <div style={{ marginTop: '2px' }}>
                           <span style={{ fontSize: '0.68rem', color: '#16a34a', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
                             ● Changed by Staff
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (s.has_custom_password) {
+                      return (
+                        <div style={{ marginTop: '2px' }}>
+                          <span style={{ fontSize: '0.68rem', color: '#2563eb', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                            ● Custom Set
                           </span>
                         </div>
                       );
@@ -469,6 +537,11 @@ export default function ManageStaffs() {
                   >
                     {roleLabel}
                   </span>
+                  {s.active_hod_appointment && (
+                    <div style={{ marginTop: '3px', fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                      Active HOD ({s.active_hod_appointment.department_code})
+                    </div>
+                  )}
                 </td>
 
                 <td>

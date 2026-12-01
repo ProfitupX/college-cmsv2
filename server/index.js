@@ -16,6 +16,7 @@ import notificationRoutes from './routes/notifications.js';
 import settingRoutes  from './routes/settings.js';
 import remarkRoutes   from './routes/remarks.js';
 import logRoutes      from './routes/logs.js';
+import declarationRoutes from './routes/declarations.js';
 
 import db from './db.js';
 
@@ -61,6 +62,7 @@ app.use('/api/notifications', notificationRoutes);
 app.use('/api/settings',      settingRoutes);
 app.use('/api/remarks',       remarkRoutes);
 app.use('/api/logs',          logRoutes);
+app.use('/api/declarations',  declarationRoutes);
 
 // ── Centralized Global Error Handler (Requirement 4) ────────
 app.use(async (err, req, res, _next) => {

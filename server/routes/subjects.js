@@ -147,16 +147,30 @@ router.put('/:id', async (req, res) => {
       );
     }
 
-    // 3. TRANSFERRING INCLUDING THINGS:
+    // 3. TRANSFERRING FACULTY ASSIGNMENTS:
     // If faculty changed, transfer marks sessions, draft records, and pending unlock requests
+    // Phase 2 Historical Protection: Only reassign staff_id for sessions in ACTIVE cycles or uncommitted drafts
+    // Historical sessions belonging to COMPLETED, LOCKED, or archived cycles remain strictly preserved
     if (newFacultyId && String(oldFacultyId) !== String(newFacultyId)) {
       await conn.execute(
-        `UPDATE marks_sessions SET staff_id = ? WHERE (subject_id = ? OR subject_id = ? OR subject_id = ?)`,
+        `UPDATE marks_sessions ms
+         LEFT JOIN assessment_cycles ac ON ac.id = ms.assessment_cycle_id
+         SET ms.staff_id = ?
+         WHERE (ms.subject_id = ? OR ms.subject_id = ? OR ms.subject_id = ?)
+           AND ms.is_archived = 0
+           AND (ac.status = 'ACTIVE' OR ms.assessment_cycle_id IS NULL)
+           AND ms.status = 'draft'`,
         [String(newFacultyId), String(subjectId), String(actualSubId), String(code)]
       );
 
       await conn.execute(
-        `UPDATE mark_unlock_requests SET staff_id = ? WHERE (subject_id = ? OR subject_id = ? OR subject_id = ?) AND status = 'pending'`,
+        `UPDATE mark_unlock_requests ur
+         LEFT JOIN marks_sessions ms ON ms.id = ur.session_id
+         LEFT JOIN assessment_cycles ac ON ac.id = ms.assessment_cycle_id
+         SET ur.staff_id = ?
+         WHERE (ur.subject_id = ? OR ur.subject_id = ? OR ur.subject_id = ?)
+           AND ur.status = 'pending'
+           AND (ac.status = 'ACTIVE' OR ms.assessment_cycle_id IS NULL)`,
         [String(newFacultyId), String(subjectId), String(actualSubId), String(code)]
       );
     }

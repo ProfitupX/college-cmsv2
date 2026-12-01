@@ -15,6 +15,8 @@ import ManageSubjects from './pages/Admin/ManageSubjects';
 import ManageStudents from './pages/Admin/ManageStudents';
 import StaffClasses from './pages/Admin/StaffClasses';
 import MarksEntryPage2021 from './pages/MarksEntryPage2021';
+import HodResultDeclarationPage from './pages/HodResultDeclarationPage';
+import NominalRollPage from './pages/NominalRollPage';
 import ErrorBoundary from './ErrorBoundary.jsx';
 
 // Search-param preserving redirect helper for URL aliases (e.g. /marks entry?classId=CL003)
@@ -99,6 +101,22 @@ function AppRoutes() {
       <Route path="/marks entry 2021" element={<NavigateWithSearch to="/marks-entry-2021" />} />
       <Route path="/marks%20entry%202021" element={<NavigateWithSearch to="/marks-entry-2021" />} />
       <Route path="/marks_entry_2021" element={<NavigateWithSearch to="/marks-entry-2021" />} />
+      <Route
+        path="/result-declaration"
+        element={
+          <ProtectedRoute>
+            <HodResultDeclarationPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/nominal-roll"
+        element={
+          <ProtectedRoute>
+            <NominalRollPage />
+          </ProtectedRoute>
+        }
+      />
       <Route
         path="/reports"
         element={

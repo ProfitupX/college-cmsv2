@@ -25,47 +25,38 @@ export const calculateAttendanceMark = (pct) => {
   return 0; // Below 80% is 0 mark
 };
 
+const hasExplicitHours = (val) => {
+  if (val === undefined || val === null || val === '') return false;
+  const parsed = Number(val);
+  return Number.isFinite(parsed);
+};
+
 export const computeAttendancePercentage = ({
   rawHours = 0,
   totalHours = 30,
   assessmentMode = 'internal1',
-  int1HoursAttended = 0,
-  int1Hours = 30,
-  int2Hours = 30,
-  labHours = 0,
-  labAttendance = 0
+  int1Hours,
+  int2Hours
 }) => {
   const isInternal2 = String(assessmentMode || '').toLowerCase().trim() === 'internal2';
+  const targetSplit = isInternal2 ? int2Hours : int1Hours;
 
-  if (isInternal2) {
-    const i1Attd = parseInt(int1HoursAttended || 0, 10);
-    const i2Attd = parseInt(rawHours || 0, 10);
-    const lAttd  = parseInt(labAttendance || 0, 10);
-
-    const i1Max = parseInt(int1Hours || 30, 10);
-    const i2Max = parseInt(int2Hours || 30, 10);
-    const lMax  = parseInt(labHours || 0, 10);
-
-    // If Internal 1 attendance was recorded (> 0 hours), compute true cumulative percentage across Theory periods:
-    if (i1Attd > 0) {
-      const cumAttended = Math.min(i1Max, Math.max(0, i1Attd)) +
-                          Math.min(i2Max, Math.max(0, i2Attd));
-
-      const cumMax = (i1Max + i2Max) || parseInt(totalHours, 10) || 60;
-      return cumMax > 0 ? Math.min(100, Math.round((cumAttended / cumMax) * 100)) : 0;
-    }
-
-    // When Internal 1 attendance is not available or not recorded, evaluate against
-    // Internal 2's active prescribed assessment hours (typically 30h) rather than dividing by 60
-    const activeMax = i2Max || parseInt(totalHours, 10) || 30;
-    const capped = Math.min(activeMax, Math.max(0, i2Attd));
-    return activeMax > 0 ? Math.min(100, Math.round((capped / activeMax) * 100)) : 0;
+  let resolvedMax;
+  if (hasExplicitHours(targetSplit)) {
+    resolvedMax = parseInt(targetSplit, 10);
+  } else if (hasExplicitHours(totalHours)) {
+    resolvedMax = parseInt(totalHours, 10);
   } else {
-    // Internal 1:
-    const tMax = parseInt(int1Hours || totalHours || 30, 10);
-    const capped = Math.min(tMax, Math.max(0, parseInt(rawHours || 0, 10)));
-    return tMax > 0 ? Math.min(100, Math.round((capped / tMax) * 100)) : 0;
+    resolvedMax = 30;
   }
+
+  if (!Number.isFinite(resolvedMax) || resolvedMax <= 0) return 0;
+
+  const parsedAttd = parseInt(rawHours, 10);
+  if (!Number.isFinite(parsedAttd) || parsedAttd <= 0) return 0;
+
+  const capped = Math.min(resolvedMax, parsedAttd);
+  return Math.min(100, Math.round((capped / resolvedMax) * 100));
 };
 
 export const computeStudentAttendanceMark = (params) => {
@@ -95,22 +86,17 @@ export const resolveAttendanceMark = (studentId, {
   const sIdStr = String(studentId || '');
   const rawHoursVal = attendanceData?.[studentId] ?? attendanceData?.[sIdStr];
 
-  // 1. If attended hours are entered or loaded in attendanceData, compute canonically:
+  // 1. If attended hours are entered or loaded in attendanceData, compute canonically (independent per assessment):
   if (rawHoursVal !== undefined && rawHoursVal !== '' && rawHoursVal !== null) {
-    const rawHours = parseInt(rawHoursVal, 10) || 0;
-    const int1Attd = int1AttendanceData?.[studentId] ?? int1AttendanceData?.[sIdStr] ?? 0;
-    const studentLab = labData?.[studentId] ?? labData?.[sIdStr] ?? {};
-    const labAttd = studentLab?.labAttendance ?? 0;
+    const parsedHours = parseInt(rawHoursVal, 10);
+    const rawHours = Number.isFinite(parsedHours) ? parsedHours : 0;
 
     return computeStudentAttendanceMark({
       rawHours,
       totalHours,
       assessmentMode,
-      int1HoursAttended: int1Attd,
       int1Hours,
-      int2Hours,
-      labHours,
-      labAttendance: labAttd
+      int2Hours
     });
   }
 
