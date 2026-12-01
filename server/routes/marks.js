@@ -41,7 +41,6 @@ function normalizeLegacyStaffId(staffId) {
   const trimmed = staffId === undefined || staffId === null ? '' : String(staffId).trim();
   return trimmed === 'S_CHITRA' ? 'FAC002' : trimmed;
 }
-
 // Server-side authentication context resolver
 // Derives identity from server middleware context or verified HMAC-SHA256 Bearer token
 export function getAuthenticatedUser(req) {
@@ -950,25 +949,29 @@ router.post('/submit', async (req, res) => {
       // Privileged administrative accounts can submit on behalf of assigned faculty
       effectiveStaffId = staffId || subObj.faculty_id || actingStaff.id;
     } else if (isActingHod) {
-      const authDept = getAuthoritativeSubjectDepartment(subObj);
-      const hodDept = actingStaff.department;
-      const isDeptSubject = authDept && hodDept && (
-        String(authDept).toLowerCase() === String(hodDept).toLowerCase() ||
-        String(subObj.department || '').toLowerCase() === String(hodDept).toLowerCase()
+      const authDept = getAuthoritativeSubjectDepartment(subObj, targetClass);
+      const subDeptCanonical = canonicalizeDepartment(subObj.department);
+      const hodDept = staffDeptCanonical || actingStaff.department;
+      const isDeptSubject = Boolean(
+        hodDept && (
+          (authDept && String(authDept).toLowerCase() === String(hodDept).toLowerCase()) ||
+          (subDeptCanonical && String(subDeptCanonical).toLowerCase() === String(hodDept).toLowerCase()) ||
+          (subObj.department && String(subObj.department).toLowerCase() === String(actingStaff.department || '').toLowerCase())
+        )
       );
 
       // Check if class belongs to HOD's department or PG owning programme
       const isDeptClass = targetClass && isClassAuthorizedForHod(targetClass, hodDept);
-      const isAssignedFaculty = String(subObj.faculty_id || '') === String(actingStaff.id);
+      const hodId = normalizeLegacyStaffId(actingStaff.id);
+      const assignedFacId = normalizeLegacyStaffId(subObj.faculty_id) || null;
+      const isAssignedFaculty = Boolean(assignedFacId && assignedFacId === hodId);
 
       if (!isAssignedFaculty && !isDeptSubject && !isDeptClass) {
         await conn.rollback();
         return res.status(403).json({ error: 'Access denied: You do not have permission to enter marks for another department\'s subject or academic programme.' });
       }
 
-      // Session owner validation: HOD can only submit under the subject's assigned faculty or the HOD themselves
-      const assignedFacId = subObj.faculty_id ? normalizeLegacyStaffId(subObj.faculty_id) : null;
-      const hodId = normalizeLegacyStaffId(actingStaff.id);
+      // Session owner validation: HOD can submit under the subject's assigned faculty or the HOD themselves
       if (staffId && String(staffId).trim()) {
         const cleanStaffId = normalizeLegacyStaffId(staffId);
 
@@ -976,7 +979,7 @@ router.post('/submit', async (req, res) => {
           await conn.rollback();
           return res.status(403).json({ error: 'Unauthorized: Session owner must be the assigned faculty member or the authorized HOD.' });
         }
-        effectiveStaffId = cleanStaffId;
+        effectiveStaffId = assignedFacId || hodId;
       } else {
         effectiveStaffId = assignedFacId || hodId;
       }
@@ -1734,7 +1737,9 @@ router.get('/sessions/:id', async (req, res) => {
 
     // Session info
     const [sessions] = await db.execute(
-      `SELECT ms.*, sub.name AS subject, sub.code, sub.type AS subject_type, cl.name AS class_name, cl.department AS class_dept,
+      `SELECT ms.*, sub.name AS subject, sub.code, sub.type AS subject_type,
+              sub.int1_hours AS sub_int1_hours, sub.int2_hours AS sub_int2_hours,
+              cl.name AS class_name, cl.department AS class_dept,
               st.name AS staff_name, st.designation AS staff_designation, st.department AS staff_department,
               sub.faculty_id AS sub_faculty_id
        FROM marks_sessions ms
@@ -1828,7 +1833,15 @@ router.get('/sessions/:id', async (req, res) => {
       subType === 'Lab' ||
       (subNameLower.includes('laboratory') && !['Lab-cum-Theory', 'Theory-cum-Lab', 'Lab cum Theory', 'Theory cum Lab'].includes(subType))
     );
-    const sessTotalHours = parseOptionalNonNegativeInt(sessions[0]?.total_hours, 0);
+    const rawSessTot = sessions[0]?.total_hours;
+    const hasSessTot = rawSessTot !== null && rawSessTot !== undefined && rawSessTot !== '' && !Number.isNaN(parseInt(rawSessTot, 10));
+    const subjectFallbackHours = sessLabel === 'internal2'
+      ? parseOptionalNonNegativeInt(sessions[0]?.sub_int2_hours, 30)
+      : parseOptionalNonNegativeInt(sessions[0]?.sub_int1_hours, 30);
+    // Preserve explicit 0 when stored on session; only fall back to subject hours when session.total_hours is NULL/missing
+    const iaDenominatorHours = hasSessTot
+      ? Math.max(0, parseInt(rawSessTot, 10))
+      : subjectFallbackHours;
 
     attendanceRows.forEach(r => {
       const rawHrs = r.actual_taken_hours !== null && r.actual_taken_hours !== undefined ? r.actual_taken_hours : r.hours_attended;
@@ -1837,14 +1850,14 @@ router.get('/sessions/:id', async (req, res) => {
       const dbMark = (r.attendance_mark !== null && r.attendance_mark !== undefined) ? parseFloat(r.attendance_mark) : null;
 
       if (isIASession && !isPureLabSession) {
-        // For IA1/IA2, always recalculate from saved attendance hours & session total_hours (never trust stale stored positive mark)
-        attendanceMarks[r.student_id] = computeAuthoritativeAttendanceMark(rawHrsNum, sessTotalHours);
+        // For IA1/IA2, recalculate from saved attendance hours & authoritative denominator (never trust stale positive DB mark)
+        attendanceMarks[r.student_id] = computeAuthoritativeAttendanceMark(rawHrsNum, iaDenominatorHours);
       } else if (dbMark !== null && dbMark > 0) {
         attendanceMarks[r.student_id] = dbMark;
       } else if (rawHrsNum > 0) {
         const isInt2 = sessLabel === 'internal2';
-        const sInt2Max = parseOptionalNonNegativeInt(sessions[0]?.int2_hours, parseOptionalNonNegativeInt(sessions[0]?.total_hours, 30));
-        const sInt1Max = parseOptionalNonNegativeInt(sessions[0]?.int1_hours, parseOptionalNonNegativeInt(sessions[0]?.total_hours, 30));
+        const sInt2Max = parseOptionalNonNegativeInt(sessions[0]?.int2_hours ?? sessions[0]?.sub_int2_hours, hasSessTot ? Math.max(0, parseInt(rawSessTot, 10)) : 30);
+        const sInt1Max = parseOptionalNonNegativeInt(sessions[0]?.int1_hours ?? sessions[0]?.sub_int1_hours, hasSessTot ? Math.max(0, parseInt(rawSessTot, 10)) : 30);
         const sTargetMax = isInt2 ? sInt2Max : sInt1Max;
         attendanceMarks[r.student_id] = computeAuthoritativeAttendanceMark(rawHrsNum, sTargetMax);
       } else {

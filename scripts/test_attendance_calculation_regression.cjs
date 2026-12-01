@@ -197,6 +197,39 @@ function makeRequest(server, method, reqPath, headers = {}, body = null) {
       status: 'locked',
       total_hours: 45,
     },
+    IA1_NULL_DENOM: {
+      id: 'IA1_NULL_DENOM',
+      subject_id: 'SUB_EC25C17',
+      class_id: 'CL_MECH',
+      session_label: 'internal1',
+      subject_type: 'Theory',
+      status: 'locked',
+      total_hours: null,
+      sub_int1_hours: 25,
+      sub_int2_hours: 20,
+    },
+    IA2_NULL_DENOM: {
+      id: 'IA2_NULL_DENOM',
+      subject_id: 'SUB_EC25C17',
+      class_id: 'CL_MECH',
+      session_label: 'internal2',
+      subject_type: 'Theory',
+      status: 'locked',
+      total_hours: null,
+      sub_int1_hours: 25,
+      sub_int2_hours: 20,
+    },
+    IA2_ZERO_DENOM: {
+      id: 'IA2_ZERO_DENOM',
+      subject_id: 'SUB_EC25C17',
+      class_id: 'CL_MECH',
+      session_label: 'internal2',
+      subject_type: 'Theory',
+      status: 'locked',
+      total_hours: 0,
+      sub_int1_hours: 25,
+      sub_int2_hours: 20,
+    },
   };
 
   const mockConn = {
@@ -278,6 +311,18 @@ function makeRequest(server, method, reqPath, headers = {}, body = null) {
       const sid = String(params[0] || '');
       if (sid === 'PURE_LAB_1') {
         return [[{ student_id: 'STU_LAB', hours_attended: 30, actual_taken_hours: 30, attendance_mark: 4, internal_exam_mark: 85, lab_attendance: 30, lab_mark: 85 }]];
+      }
+      if (sid === 'IA1_NULL_DENOM') {
+        // 24/25 = 96% -> 5 marks (uses sub_int1_hours=25, NOT 30 or 20)
+        return [[{ student_id: 'STU_IA1_NULL', hours_attended: 24, actual_taken_hours: 24, attendance_mark: 2, internal_exam_mark: 80, lab_attendance: null, lab_mark: null }]];
+      }
+      if (sid === 'IA2_NULL_DENOM') {
+        // 18/20 = 90% -> 3 marks (uses sub_int2_hours=20, NOT 25 or 30)
+        return [[{ student_id: 'STU_IA2_NULL', hours_attended: 18, actual_taken_hours: 18, attendance_mark: 5, internal_exam_mark: 80, lab_attendance: null, lab_mark: null }]];
+      }
+      if (sid === 'IA2_ZERO_DENOM') {
+        // Explicit 0 total_hours on session -> 0 marks (not treated as missing/20/30)
+        return [[{ student_id: 'STU_IA2_ZERO', hours_attended: 18, actual_taken_hours: 18, attendance_mark: 5, internal_exam_mark: 80, lab_attendance: null, lab_mark: null }]];
       }
       // Stale incorrect stored positive attendance_mark=5 for 18/20 (should recalculate to 3!)
       return [[
@@ -408,6 +453,24 @@ function makeRequest(server, method, reqPath, headers = {}, body = null) {
     const res = await makeRequest(server, 'GET', '/api/marks/sessions/PURE_LAB_1', { Authorization: `Bearer ${token}` });
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.body.attendanceMarks.STU_LAB, 4);
+  });
+
+  await asyncTest('GET /api/marks/sessions/:id falls back to sub_int1_hours for legacy NULL total_hours on IA1', async () => {
+    const res = await makeRequest(server, 'GET', '/api/marks/sessions/IA1_NULL_DENOM', { Authorization: `Bearer ${token}` });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.body.attendanceMarks.STU_IA1_NULL, 5); // 24/25 = 96% -> 5
+  });
+
+  await asyncTest('GET /api/marks/sessions/:id falls back to sub_int2_hours for legacy NULL total_hours on IA2', async () => {
+    const res = await makeRequest(server, 'GET', '/api/marks/sessions/IA2_NULL_DENOM', { Authorization: `Bearer ${token}` });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.body.attendanceMarks.STU_IA2_NULL, 3); // 18/20 = 90% -> 3
+  });
+
+  await asyncTest('GET /api/marks/sessions/:id preserves explicit 0 total_hours (returns 0 marks)', async () => {
+    const res = await makeRequest(server, 'GET', '/api/marks/sessions/IA2_ZERO_DENOM', { Authorization: `Bearer ${token}` });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.body.attendanceMarks.STU_IA2_ZERO, 0);
   });
 
   server.close();

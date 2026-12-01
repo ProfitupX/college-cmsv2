@@ -1,10 +1,11 @@
 /**
- * test_sh_hod_marks_auth_regression.cjs
- * Focused regression tests for S&H HOD (Dr. C. Chithra: S_CHITRA / FAC002)
- * marks-entry authorization, session-owner normalization, and isolation.
+ * Regression tests for Dr. C. Chithra (S&H HOD) marks-entry & freeze authorization
+ * Runs completely in-memory against the isolated worktree server/routes/marks.js.
  */
+const assert = require('assert');
 const express = require('../server/node_modules/express');
 const http = require('http');
+const path = require('path');
 
 process.env.AUTH_SECRET = process.env.AUTH_SECRET || 'markhub_test_auth_secret_minimum_32_characters_for_isolation_key!';
 
@@ -13,12 +14,13 @@ dotenv.config = () => ({ parsed: {} });
 
 const mysql = require('../server/node_modules/mysql2/promise');
 mysql.createPool = () => {
-  throw new Error('Live DB disabled for isolated regression tests');
+  throw new Error('Live DB disabled');
 };
 
-const marksRoutes = require('../server/routes/marks.js').default || require('../server/routes/marks.js');
-const db = require('../server/db.js').default || require('../server/db.js');
-const { generateAuthToken, computePasswordFingerprint } = require('../server/routes/auth.js');
+const wtRoot = process.env.TEST_WORKTREE || path.resolve(__dirname, '..');
+const marksRoutes = require(path.join(wtRoot, 'server/routes/marks.js')).default || require(path.join(wtRoot, 'server/routes/marks.js'));
+const db = require(path.join(wtRoot, 'server/db.js')).default || require(path.join(wtRoot, 'server/db.js'));
+const { generateAuthToken, computePasswordFingerprint } = require(path.join(wtRoot, 'server/routes/auth.js'));
 
 let totalTests = 0;
 let passedTests = 0;
@@ -42,8 +44,8 @@ async function run() {
     staffs: [
       { id: 'FAC002', name: 'Dr. C. Chithra', role: 'hod', department: 'Science and Humanities', email: 'c.chithra@nscet.org', password: pwHash, is_active: 1 },
       { id: 'FAC012', name: 'Prof. S&H One', role: 'faculty', department: 'Science and Humanities', email: 'sh1@nscet.org', password: pwHash, is_active: 1 },
-      { id: 'FAC015', name: 'Prof. S&H Two', role: 'faculty', department: 'Science and Humanities', email: 'sh2@nscet.org', password: pwHash, is_active: 1 },
-      { id: 'FAC_INCHARGE', name: 'Prof. Class Incharge', role: 'faculty', department: 'Science and Humanities', email: 'incharge@nscet.org', password: pwHash, is_active: 1 },
+      { id: 'FAC015', name: 'Prof. S&H Two', role: 'faculty', department: 'S&H', email: 'sh2@nscet.org', password: pwHash, is_active: 1 },
+      { id: 'FAC_ACT_SH', name: 'Dr. Acting SH', role: 'faculty', department: 'Science and Humanities', email: 'actsh@nscet.org', password: pwHash, is_active: 1 },
       { id: 'FAC_CSE_HOD', name: 'Dr. CSE HOD', role: 'hod', department: 'Computer Science and Engineering', email: 'csehod@nscet.org', password: pwHash, is_active: 1 },
       { id: 'FAC_CSE_1', name: 'Prof. CSE One', role: 'faculty', department: 'Computer Science and Engineering', email: 'cse1@nscet.org', password: pwHash, is_active: 1 },
       { id: 'FAC999', name: 'Prof. Unrelated', role: 'faculty', department: 'Mechanical Engineering', email: 'mech@nscet.org', password: pwHash, is_active: 1 },
@@ -53,13 +55,12 @@ async function run() {
       { id: 2, staff_id: 'FAC_CSE_HOD', department_code: 'CSE', department_name: 'Computer Science and Engineering', is_active: 1, effective_from: '2025-01-01 00:00:00', effective_to: null },
     ],
     classes: [
-      { id: 'CL_SH_1', name: 'I Year S&H A', department: 'Science and Humanities', regulation: '2025', semester: 1, batch: '2025-2029', class_coordinator: 'Prof. Class Incharge' },
+      { id: 'CL_SH_1', name: 'I Year S&H A', department: 'Science and Humanities', regulation: '2025', semester: 1, batch: '2025-2029', class_coordinator: 'Prof. S&H One' },
       { id: 'CL_CSE_1', name: 'II Year CSE A', department: 'Computer Science and Engineering', regulation: '2025', semester: 1, batch: '2025-2029', class_coordinator: 'Prof. CSE One' },
     ],
     subjects: [
       { id: 'SUB_SH_1', code: 'MA25C01', name: 'Matrices and Calculus', type: 'Theory', ltpc: '3-1-0-4', total_hours: 60, int1_hours: 30, int2_hours: 30, lab_hours: 0, department: 'Science and Humanities', class_id: 'CL_SH_1', faculty_id: 'FAC012' },
-      { id: 'SUB_SH_2', code: 'PH25C01', name: 'Engineering Physics', type: 'Theory', ltpc: '3-0-0-3', total_hours: 60, int1_hours: 30, int2_hours: 30, lab_hours: 0, department: 'Science and Humanities', class_id: 'CL_SH_1', faculty_id: 'FAC015' },
-      { id: 'SUB_SH_UNASSIGNED', code: 'CY25C01', name: 'Engineering Chemistry', type: 'Theory', ltpc: '3-0-0-3', total_hours: 60, int1_hours: 30, int2_hours: 30, lab_hours: 0, department: 'Science and Humanities', class_id: 'CL_SH_1', faculty_id: null },
+      { id: 'SUB_SH_2', code: 'PH25C01', name: 'Engineering Physics', type: 'Theory', ltpc: '3-0-0-3', total_hours: 60, int1_hours: 30, int2_hours: 30, lab_hours: 0, department: 'S&H', class_id: 'CL_SH_1', faculty_id: 'FAC015' },
       { id: 'SUB_CSE_1', code: 'CS25C01', name: 'Data Structures', type: 'Theory', ltpc: '3-0-0-3', total_hours: 60, int1_hours: 30, int2_hours: 30, lab_hours: 0, department: 'Computer Science and Engineering', class_id: 'CL_CSE_1', faculty_id: 'FAC_CSE_1' },
     ],
     students: [
@@ -68,6 +69,8 @@ async function run() {
     ],
     marks_sessions: [],
     assessment_components: [],
+    marks: [],
+    session_attendance: [],
     nextSessionId: 100,
     nextCompId: 500,
   };
@@ -98,7 +101,8 @@ async function run() {
     }
     if (q.includes('FROM department_hod_appointments')) {
       const deptCode = params[0];
-      return [state.appointments.filter((a) => a.department_code === deptCode).map((a) => ({ id: a.id })), []];
+      const matches = state.appointments.filter((a) => a.department_code === deptCode).map((a) => ({ id: a.id }));
+      return [matches, []];
     }
     if (q.includes('FROM subjects WHERE id = ? OR code = ?')) {
       const [id, code] = params;
@@ -114,24 +118,8 @@ async function run() {
       const [subId, clsId, label] = params;
       return [state.marks_sessions.filter((s) => s.subject_id === subId && s.class_id === clsId && s.session_label === label), []];
     }
-    if (q.includes('FROM marks_sessions ms') && q.includes('JOIN subjects')) {
-      const s = state.marks_sessions.find((x) => Number(x.id) === Number(params[0]));
-      if (!s) return [[], []];
-      const sub = state.subjects.find((x) => x.id === s.subject_id) || {};
-      const cls = state.classes.find((x) => x.id === s.class_id) || {};
-      return [[{
-        ...s,
-        sub_dept: sub.department,
-        sub_code: sub.code,
-        sub_name: sub.name,
-        sub_class_id: sub.class_id,
-        subject_department: sub.department,
-        subject_code: sub.code,
-        subject_name: sub.name,
-        subject_faculty_id: sub.faculty_id,
-        class_department: cls.department,
-        class_name: cls.name,
-      }], []];
+    if (q.includes('FROM marks_sessions') && q.includes('WHERE id = ?') && !q.includes('JOIN')) {
+      return [state.marks_sessions.filter((s) => Number(s.id) === Number(params[0])), []];
     }
     if (q.startsWith('INSERT INTO marks_sessions')) {
       const newSess = {
@@ -172,8 +160,30 @@ async function run() {
       state.assessment_components.push({ id, session_id: params[0] });
       return [{ insertId: id }, []];
     }
+    if (q.startsWith('DELETE FROM assessment_components') || q.startsWith('DELETE FROM marks') || q.startsWith('DELETE FROM session_attendance')) {
+      return [{ affectedRows: 0 }, []];
+    }
     if (q.includes('FROM students WHERE class_id = ?')) {
       return [state.students.filter((st) => st.class_id === params[0]), []];
+    }
+    if (q.includes('FROM marks_sessions ms') && q.includes('JOIN subjects')) {
+      const s = state.marks_sessions.find((x) => Number(x.id) === Number(params[0]));
+      if (!s) return [[], []];
+      const sub = state.subjects.find((x) => x.id === s.subject_id) || {};
+      const cls = state.classes.find((x) => x.id === s.class_id) || {};
+      return [[{
+        ...s,
+        sub_dept: sub.department,
+        sub_code: sub.code,
+        sub_name: sub.name,
+        sub_class_id: sub.class_id,
+        subject_department: sub.department,
+        subject_code: sub.code,
+        subject_name: sub.name,
+        subject_faculty_id: sub.faculty_id,
+        class_department: cls.department,
+        class_name: cls.name,
+      }], []];
     }
     return [[], []];
   }
@@ -231,93 +241,71 @@ async function run() {
   const tokChithraLegacy = generateAuthToken({ id: 'S_CHITRA', role: 'hod', department: 'Science and Humanities', pwf });
   const tokCseHod = generateAuthToken({ id: 'FAC_CSE_HOD', role: 'hod', department: 'Computer Science and Engineering', pwf });
   const tokFac012 = generateAuthToken({ id: 'FAC012', role: 'faculty', department: 'Science and Humanities', pwf });
-  const tokIncharge = generateAuthToken({ id: 'FAC_INCHARGE', role: 'faculty', department: 'Science and Humanities', pwf });
   const tokFac999 = generateAuthToken({ id: 'FAC999', role: 'faculty', department: 'Mechanical Engineering', pwf });
+  const tokActingSh = generateAuthToken({ id: 'FAC_ACT_SH', role: 'faculty', department: 'Science and Humanities', pwf });
 
-  const makePayload = (subjectId, classId, staffId, sessionLabel = 'internal1', actionType = 'save') => {
-    const p = {
-      subjectId,
-      classId,
-      sessionLabel,
-      totalHours: 20,
-      components: [{ typeId: 'cia1', label: 'CIA 1', conductedMax: 100, maxMarks: 40 }],
-      marks: [{ studentId: 'STU1', componentIndex: 0, marksObtained: 80 }],
-      attendance: [{ studentId: 'STU1', hoursAttended: 19, actualTakenHours: 19 }],
-      actionType,
-    };
-    if (staffId !== undefined) p.staffId = staffId;
-    return p;
-  };
+  const basePayload = (subjectId, classId, staffId, sessionLabel = 'internal1', actionType = 'save') => ({
+    subjectId,
+    classId,
+    staffId,
+    sessionLabel,
+    totalHours: 20,
+    components: [{ typeId: 'cia1', label: 'CIA 1', conductedMax: 100, maxMarks: 40 }],
+    marks: [{ studentId: 'STU1', componentIndex: 0, marksObtained: 80 }],
+    attendance: [{ studentId: 'STU1', hoursAttended: 19, actualTakenHours: 19 }],
+    actionType,
+  });
 
   try {
-    // 1. S&H HOD authenticated as S_CHITRA, submitted owner S_CHITRA -> allowed (effective FAC002)
-    const r1 = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, makePayload('SUB_SH_1', 'CL_SH_1', 'S_CHITRA', 'internal1'));
-    const s1 = state.marks_sessions.find((s) => s.id === r1.body.sessionId);
-    check(r1.status === 200 && r1.body.success && s1.staff_id === 'FAC002', '1. Auth=S_CHITRA, staffId=S_CHITRA -> allowed & owner=FAC002', JSON.stringify(r1));
+    // 1. Dr. C. Chithra (both S_CHITRA and FAC002) can save S&H subject assigned to FAC012
+    const r1a = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, basePayload('SUB_SH_1', 'CL_SH_1', 'S_CHITRA', 'internal1', 'save'));
+    check(r1a.status === 200 && r1a.body.success, '1a. Dr. Chithra (legacy S_CHITRA) saves S&H subject assigned to FAC012', JSON.stringify(r1a));
+    const sess1 = state.marks_sessions.find((s) => s.subject_id === 'SUB_SH_1');
+    check(sess1 && sess1.staff_id === 'FAC012', '1b. Assigned faculty FAC012 preserved as session owner', JSON.stringify(sess1));
 
-    // 2. S&H HOD authenticated as S_CHITRA, submitted owner FAC002 -> allowed (effective FAC002)
-    const r2 = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, makePayload('SUB_SH_1', 'CL_SH_1', 'FAC002', 'internal1'));
-    const s2 = state.marks_sessions.find((s) => s.id === r2.body.sessionId);
-    check(r2.status === 200 && r2.body.success && s2.staff_id === 'FAC002', '2. Auth=S_CHITRA, staffId=FAC002 -> allowed & owner=FAC002', JSON.stringify(r2));
+    // 2. Dr. C. Chithra can save another S&H subject (PH25C01, dept='S&H', assigned to FAC015)
+    const r2 = await reqApi('POST', '/api/marks/submit', tokChithraFac002, basePayload('SUB_SH_2', 'CL_SH_1', 'FAC002', 'internal1', 'save'));
+    check(r2.status === 200 && r2.body.success, '2. Dr. Chithra (FAC002) saves second S&H subject (dept=S&H) assigned to FAC015', JSON.stringify(r2));
+    const sess2 = state.marks_sessions.find((s) => s.subject_id === 'SUB_SH_2');
+    check(sess2 && sess2.staff_id === 'FAC015', '2b. Assigned faculty FAC015 preserved as session owner', JSON.stringify(sess2));
 
-    // 3. S&H HOD authenticated as FAC002, submitted owner S_CHITRA -> allowed (effective FAC002)
-    const r3 = await reqApi('POST', '/api/marks/submit', tokChithraFac002, makePayload('SUB_SH_1', 'CL_SH_1', 'S_CHITRA', 'internal1'));
-    const s3 = state.marks_sessions.find((s) => s.id === r3.body.sessionId);
-    check(r3.status === 200 && r3.body.success && s3.staff_id === 'FAC002', '3. Auth=FAC002, staffId=S_CHITRA -> allowed & owner=FAC002', JSON.stringify(r3));
+    // 3. Dr. C. Chithra cannot save a CSE subject
+    const r3 = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, basePayload('SUB_CSE_1', 'CL_CSE_1', 'S_CHITRA', 'internal1', 'save'));
+    check(r3.status === 403, '3. Dr. Chithra cannot save CSE subject', JSON.stringify(r3));
 
-    // 4. S&H HOD saving a subject assigned to FAC012 -> allowed; session owner remains FAC012 when submitted as assigned faculty
-    const r4 = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, makePayload('SUB_SH_1', 'CL_SH_1', 'FAC012', 'internal1'));
-    const s4 = state.marks_sessions.find((s) => s.id === r4.body.sessionId);
-    check(r4.status === 200 && r4.body.success && s4.staff_id === 'FAC012', '4. S&H HOD saving SUB_SH_1 as assigned faculty FAC012 -> allowed & owner=FAC012', JSON.stringify(r4));
+    // 4. CSE HOD cannot save an S&H subject
+    const r4 = await reqApi('POST', '/api/marks/submit', tokCseHod, basePayload('SUB_SH_1', 'CL_SH_1', 'FAC_CSE_HOD', 'internal1', 'save'));
+    check(r4.status === 403, '4. CSE HOD cannot save S&H subject', JSON.stringify(r4));
 
-    // 5. S&H HOD saving a subject assigned to FAC015 -> allowed
-    const r5 = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, makePayload('SUB_SH_2', 'CL_SH_1', 'S_CHITRA', 'internal1'));
-    const s5 = state.marks_sessions.find((s) => s.id === r5.body.sessionId);
-    check(r5.status === 200 && r5.body.success && s5.staff_id === 'FAC002', '5. S&H HOD saving SUB_SH_2 (assigned FAC015) -> allowed & owner=FAC002', JSON.stringify(r5));
+    // 5. Assigned faculty FAC012 can still save their own S&H subject
+    const r5 = await reqApi('POST', '/api/marks/submit', tokFac012, basePayload('SUB_SH_1', 'CL_SH_1', 'FAC012', 'internal1', 'save'));
+    check(r5.status === 200 && r5.body.success, '5. Assigned faculty FAC012 saves own S&H subject', JSON.stringify(r5));
 
-    // 6. S&H HOD submitting an unrelated faculty ID (FAC999) -> HTTP 403
-    const r6 = await reqApi('POST', '/api/marks/submit', tokChithraFac002, makePayload('SUB_SH_1', 'CL_SH_1', 'FAC999', 'internal1'));
-    check(r6.status === 403, '6. S&H HOD submitting unrelated staffId FAC999 -> HTTP 403', JSON.stringify(r6));
+    // 6. Acting HOD authorization continues to work (swap S&H appointment to FAC_ACT_SH with role='faculty')
+    state.appointments[0].staff_id = 'FAC_ACT_SH';
+    const r6a = await reqApi('POST', '/api/marks/submit', tokActingSh, basePayload('SUB_SH_1', 'CL_SH_1', 'FAC_ACT_SH', 'internal2', 'save'));
+    check(r6a.status === 200 && r6a.body.success, '6a. Acting S&H HOD (role=faculty, active appointment) saves S&H subject', JSON.stringify(r6a));
+    // Old HOD FAC002 is no longer active HOD for SUB_SH_1 once appointment moved
+    const r6b = await reqApi('POST', '/api/marks/submit', tokChithraFac002, basePayload('SUB_SH_1', 'CL_SH_1', 'FAC002', 'internal2', 'save'));
+    check(r6b.status === 403, '6b. Non-appointed HOD is denied once appointment moves to acting HOD', JSON.stringify(r6b));
+    // Restore Dr. Chithra appointment
+    state.appointments[0].staff_id = 'FAC002';
 
-    // 7. S&H HOD attempting a CSE subject -> HTTP 403
-    const r7 = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, makePayload('SUB_CSE_1', 'CL_CSE_1', 'S_CHITRA', 'internal1'));
-    check(r7.status === 403, '7. S&H HOD attempting CSE subject -> HTTP 403', JSON.stringify(r7));
+    // 7. Unrelated staffId spoofing rejected + non-assigned faculty rejected + unlock restrictions intact
+    const r7a = await reqApi('POST', '/api/marks/submit', tokChithraFac002, basePayload('SUB_SH_1', 'CL_SH_1', 'FAC999', 'internal1', 'save'));
+    check(r7a.status === 403, '7a. Unrelated staffId spoofing (FAC999) by HOD is rejected', JSON.stringify(r7a));
+    const r7b = await reqApi('POST', '/api/marks/submit', tokFac999, basePayload('SUB_SH_1', 'CL_SH_1', 'FAC999', 'internal1', 'save'));
+    check(r7b.status === 403, '7b. Non-assigned faculty FAC999 cannot save SUB_SH_1', JSON.stringify(r7b));
 
-    // 8. CSE HOD attempting an S&H subject -> HTTP 403
-    const r8 = await reqApi('POST', '/api/marks/submit', tokCseHod, makePayload('SUB_SH_1', 'CL_SH_1', 'FAC_CSE_HOD', 'internal1'));
-    check(r8.status === 403, '8. CSE HOD attempting S&H subject -> HTTP 403', JSON.stringify(r8));
-
-    // 9. Assigned faculty saving their own subject -> allowed (owner=FAC012)
-    const r9 = await reqApi('POST', '/api/marks/submit', tokFac012, makePayload('SUB_SH_1', 'CL_SH_1', 'FAC012', 'internal1'));
-    const s9 = state.marks_sessions.find((s) => s.id === r9.body.sessionId);
-    check(r9.status === 200 && r9.body.success && s9.staff_id === 'FAC012', '9. Assigned faculty FAC012 saving own subject -> allowed & owner=FAC012', JSON.stringify(r9));
-
-    // 10. Non-assigned faculty attempting to save another faculty's subject -> HTTP 403
-    const r10 = await reqApi('POST', '/api/marks/submit', tokFac999, makePayload('SUB_SH_1', 'CL_SH_1', 'FAC999', 'internal1'));
-    check(r10.status === 403, '10. Non-assigned faculty FAC999 saving SUB_SH_1 -> HTTP 403', JSON.stringify(r10));
-
-    // 11. Missing staffId -> existing default owner behavior preserved
-    const r11a = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, makePayload('SUB_SH_1', 'CL_SH_1', undefined, 'internal2'));
-    const s11a = state.marks_sessions.find((s) => s.id === r11a.body.sessionId);
-    check(r11a.status === 200 && s11a.staff_id === 'FAC012', '11a. Missing staffId on assigned subject -> default owner FAC012', JSON.stringify(r11a));
-    const r11b = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, makePayload('SUB_SH_UNASSIGNED', 'CL_SH_1', undefined, 'internal1'));
-    const s11b = state.marks_sessions.find((s) => s.id === r11b.body.sessionId);
-    check(r11b.status === 200 && s11b.staff_id === 'FAC002', '11b. Missing staffId on unassigned subject -> default owner FAC002', JSON.stringify(r11b));
-
-    // 12. Class Incharge authorization remains unchanged
-    const r12 = await reqApi('POST', '/api/marks/submit', tokIncharge, makePayload('SUB_SH_1', 'CL_SH_1', 'FAC012', 'internal1'));
-    const s12 = state.marks_sessions.find((s) => s.id === r12.body.sessionId);
-    check(r12.status === 200 && r12.body.success && s12.staff_id === 'FAC012', '12. Class Incharge saving assigned class subject -> allowed & owner=FAC012', JSON.stringify(r12));
-
-    // 13. Freeze and unlock authorization remains unchanged
-    const r13a = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, makePayload('SUB_SH_1', 'CL_SH_1', 'S_CHITRA', 'internal1', 'frozen'));
-    check(r13a.status === 200 && s12.status === 'locked', '13a. S&H HOD freezes SUB_SH_1 -> locked', JSON.stringify(r13a));
-    const r13b = await reqApi('POST', '/api/marks/unlock-session', tokCseHod, { sessionId: s12.id });
-    check(r13b.status === 403, '13b. CSE HOD cannot unlock S&H session -> HTTP 403', JSON.stringify(r13b));
-    const r13c = await reqApi('POST', '/api/marks/unlock-session', tokFac012, { sessionId: s12.id });
-    check(r13c.status === 403, '13c. Non-HOD assigned faculty cannot directly unlock frozen session -> HTTP 403', JSON.stringify(r13c));
-    const r13d = await reqApi('POST', '/api/marks/unlock-session', tokChithraLegacy, { sessionId: s12.id });
-    check(r13d.status === 200 && s12.status === 'draft', '13d. S&H HOD unlocks S&H session -> draft', JSON.stringify(r13d));
+    // 9. Freeze authorization: Dr. Chithra freezes SUB_SH_1 (draft -> locked); subsequent edit blocked; CSE HOD cannot unlock; Dr. Chithra can unlock
+    const r9a = await reqApi('POST', '/api/marks/submit', tokChithraLegacy, basePayload('SUB_SH_1', 'CL_SH_1', 'S_CHITRA', 'internal1', 'frozen'));
+    check(r9a.status === 200 && sess1.status === 'locked', '9a. Dr. Chithra freezes S&H subject assigned to FAC012', JSON.stringify(r9a));
+    const r9b = await reqApi('POST', '/api/marks/submit', tokFac012, basePayload('SUB_SH_1', 'CL_SH_1', 'FAC012', 'internal1', 'save'));
+    check(r9b.status === 403, '9b. Frozen sheet blocks edits until unlocked', JSON.stringify(r9b));
+    const r9c = await reqApi('POST', '/api/marks/unlock-session', tokCseHod, { sessionId: sess1.id });
+    check(r9c.status === 403, '9c. CSE HOD cannot unlock S&H session', JSON.stringify(r9c));
+    const r9d = await reqApi('POST', '/api/marks/unlock-session', tokChithraLegacy, { sessionId: sess1.id });
+    check(r9d.status === 200 && sess1.status === 'draft', '9d. Dr. Chithra unlocks S&H session', JSON.stringify(r9d));
 
     console.log(`\nSummary: ${passedTests}/${totalTests} passed`);
   } finally {

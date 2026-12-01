@@ -252,17 +252,20 @@ export const marksAPI = {
     const res = await get(`/marks/sessions/${id}`);
     if (res && res.session) {
       if (!res.attendanceMarks) res.attendanceMarks = {};
-      const rawTot = res.session.total_hours;
-      const tHours = (rawTot !== undefined && rawTot !== null && rawTot !== '' && !Number.isNaN(parseInt(rawTot, 10)))
-        ? parseInt(rawTot, 10)
-        : 30;
       const mode = res.session.session_label || 'internal1';
+      const isInt2 = String(mode).toLowerCase().trim() === 'internal2';
+      const rawTot = res.session.total_hours;
+      const hasTot = rawTot !== undefined && rawTot !== null && rawTot !== '' && !Number.isNaN(parseInt(rawTot, 10));
+      const subFallback = isInt2 ? res.session.sub_int2_hours : res.session.sub_int1_hours;
+      const hasSubFallback = subFallback !== undefined && subFallback !== null && subFallback !== '' && !Number.isNaN(parseInt(subFallback, 10));
+      const tHours = hasTot ? parseInt(rawTot, 10) : (hasSubFallback ? parseInt(subFallback, 10) : 30);
+
       const sInt1 = (res.session.int1_hours !== undefined && res.session.int1_hours !== null && res.session.int1_hours !== '')
         ? parseInt(res.session.int1_hours, 10)
-        : undefined;
+        : (hasTot ? undefined : (res.session.sub_int1_hours !== undefined && res.session.sub_int1_hours !== null ? parseInt(res.session.sub_int1_hours, 10) : undefined));
       const sInt2 = (res.session.int2_hours !== undefined && res.session.int2_hours !== null && res.session.int2_hours !== '')
         ? parseInt(res.session.int2_hours, 10)
-        : undefined;
+        : (hasTot ? undefined : (res.session.sub_int2_hours !== undefined && res.session.sub_int2_hours !== null ? parseInt(res.session.sub_int2_hours, 10) : undefined));
       const sLab = (res.session.lab_hours !== undefined && res.session.lab_hours !== null && res.session.lab_hours !== '')
         ? parseInt(res.session.lab_hours, 10)
         : 0;

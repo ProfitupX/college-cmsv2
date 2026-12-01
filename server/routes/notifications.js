@@ -94,7 +94,7 @@ router.get('/:role/:userId', async (req, res) => {
       isAppointedHod = Boolean(activeHod && canonicalCallerId === String(activeHod.id));
       isVerifiedCoordinator = await resolveIsClassCoordinator(staff, callerRole);
 
-      if (requestedRole === 'hod' && !isAppointedHod && callerRole !== 'hod') {
+      if (requestedRole === 'hod' && !isAppointedHod) {
         return res.status(403).json({ error: 'Forbidden: You are not authorized to impersonate HOD.' });
       }
       if (requestedRole === 'class_coordinator' && !isVerifiedCoordinator) {
@@ -136,10 +136,10 @@ router.get('/:role/:userId', async (req, res) => {
     if (isLeadership) {
       // Leadership (admin, principal, vice_principal) has institution-wide visibility across all departments
       const query = `
-        SELECT * FROM notifications 
-        WHERE (target_id = ?) 
+        SELECT * FROM notifications
+        WHERE (target_id = ?)
            OR (target_role IN (${rolePlaceholders}, 'all', 'all_staff'))
-        ORDER BY created_at DESC 
+        ORDER BY created_at DESC
         LIMIT 50
       `;
       const [rows] = await db.query(query, [userId, ...rolesArray]);
@@ -179,11 +179,11 @@ router.get('/:role/:userId', async (req, res) => {
       // 3. Department-scoped role notices with NO target_id matching this user's department
       // Targeted private notifications (target_id IS NOT NULL) are NEVER exposed to other users!
       const query = `
-        SELECT * FROM notifications 
-        WHERE (target_id = ? OR (? = 'FAC002' AND target_id = 'S_CHITRA')) 
+        SELECT * FROM notifications
+        WHERE (target_id = ? OR (? = 'FAC002' AND target_id = 'S_CHITRA'))
            OR ((target_id IS NULL OR target_id = '') AND target_role IN ('all', 'all_staff') AND (target_department IS NULL OR target_department = ''))
            OR ((target_id IS NULL OR target_id = '') AND target_role IN (${rolePlaceholders}, 'all', 'all_staff') AND target_department IN (${aliasPlaceholders}))
-        ORDER BY created_at DESC 
+        ORDER BY created_at DESC
         LIMIT 50
       `;
 
@@ -193,10 +193,10 @@ router.get('/:role/:userId', async (req, res) => {
     } else {
       // If no department specified, only personal messages and non-targeted global broadcasts
       const query = `
-        SELECT * FROM notifications 
-        WHERE (target_id = ? OR (? = 'FAC002' AND target_id = 'S_CHITRA')) 
+        SELECT * FROM notifications
+        WHERE (target_id = ? OR (? = 'FAC002' AND target_id = 'S_CHITRA'))
            OR ((target_id IS NULL OR target_id = '') AND target_role IN ('all', 'all_staff') AND (target_department IS NULL OR target_department = ''))
-        ORDER BY created_at DESC 
+        ORDER BY created_at DESC
         LIMIT 50
       `;
       const [rows] = await db.query(query, [userId, userId]);
