@@ -14,6 +14,7 @@ import {
   KeyRound,
   BookMarked,
   Shield,
+  CheckCircle2,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useMarks } from '../../context/MarksContext';
@@ -36,6 +37,7 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onMobileClose
         { to: '/admin/staffs', icon: Users, label: 'Manage Staffs' },
         { to: '/admin/staff-classes', icon: BookMarked, label: 'Staff Classes' },
         { to: '/admin/students', icon: GraduationCap, label: 'Manage Students' },
+        { to: '/nominal-roll', icon: Users, label: 'Nominal Roll Details' },
         { to: '/reports', icon: BarChart3, label: 'Reports' },
         { to: '/admin', icon: Shield, label: 'Admin Panel' },
         { to: '/settings', icon: Settings, label: 'Settings' },
@@ -44,6 +46,8 @@ export default function Sidebar({ collapsed, mobileOpen, onToggle, onMobileClose
         { to: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
         { to: '/marks-entry', icon: ClipboardEdit, label: '2025 Reg. Marks' },
         { to: '/marks-entry-2021', icon: BookMarked, label: '2021 Reg. Marks' },
+        ...(user?.role === 'hod' ? [{ to: '/result-declaration', icon: CheckCircle2, label: 'Result Declaration' }] : []),
+        ...(user?.role === 'hod' || isPrincipal ? [{ to: '/nominal-roll', icon: Users, label: 'Nominal Roll Details' }] : []),
         ...(user?.role === 'hod' || user?.isClassCoordinator || isPrincipal ? [{ to: '/reports', icon: BarChart3, label: 'Reports' }] : []),
         { to: '/settings', icon: Settings, label: 'Settings' },
       ];

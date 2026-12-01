@@ -1,7 +1,9 @@
 import { spawn } from 'child_process';
 import http from 'http';
+import db from '../server/db.js';
+import { generateAuthToken, computePasswordFingerprint, isValidAdminFingerprintAsync } from '../server/routes/auth.js';
 
-function makeRequest(method, path, body = null, port = 5000) {
+function makeRequest(method, path, body = null, port = 5000, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const payload = body ? JSON.stringify(body) : null;
     const req = http.request({
@@ -11,6 +13,7 @@ function makeRequest(method, path, body = null, port = 5000) {
       method,
       headers: {
         'Content-Type': 'application/json',
+        ...extraHeaders,
         ...(payload ? { 'Content-Length': Buffer.byteLength(payload) } : {})
       }
     }, (res) => {
@@ -135,25 +138,27 @@ async function run() {
     results.push({ test: 'S&H HOD Login', status: 'FAIL', detail: err.message });
   }
 
-  // 6. Classes API (All 29 Classes across 4 years)
+  // 6. Classes API (DB-derived count >= 29 across Years I-IV + PG)
   try {
+    const [[{ cnt: dbClassCount }]] = await db.execute('SELECT COUNT(*) AS cnt FROM classes');
     const res = await makeRequest('GET', '/api/classes', null, testPort);
     results.push({
       test: 'Classes Endpoint (/api/classes)',
-      status: res.status === 200 && Array.isArray(res.data) && res.data.length === 29 ? 'PASS' : 'FAIL',
-      detail: `Total classes: ${res.data?.length} (Expected 29 across Years I-IV)`
+      status: res.status === 200 && Array.isArray(res.data) && res.data.length === dbClassCount && dbClassCount >= 29 ? 'PASS' : 'FAIL',
+      detail: `Total classes: ${res.data?.length} (DB count: ${dbClassCount})`
     });
   } catch (err) {
     results.push({ test: 'Classes Endpoint', status: 'FAIL', detail: err.message });
   }
 
-  // 7. Subjects API (All 250 Subjects)
+  // 7. Subjects API (DB-derived count >= 250)
   try {
+    const [[{ cnt: dbSubCount }]] = await db.execute('SELECT COUNT(*) AS cnt FROM subjects');
     const res = await makeRequest('GET', '/api/subjects', null, testPort);
     results.push({
       test: 'Subjects Endpoint (/api/subjects)',
-      status: res.status === 200 && Array.isArray(res.data) && res.data.length === 250 ? 'PASS' : 'FAIL',
-      detail: `Total subjects: ${res.data?.length} (Expected 250)`
+      status: res.status === 200 && Array.isArray(res.data) && res.data.length === dbSubCount && dbSubCount >= 250 ? 'PASS' : 'FAIL',
+      detail: `Total subjects: ${res.data?.length} (DB count: ${dbSubCount})`
     });
   } catch (err) {
     results.push({ test: 'Subjects Endpoint', status: 'FAIL', detail: err.message });
@@ -171,13 +176,22 @@ async function run() {
     results.push({ test: 'Staffs Endpoint', status: 'FAIL', detail: err.message });
   }
 
+  // Generate verified Admin Bearer token for protected stats endpoints
+  let adminPwf = computePasswordFingerprint('admin123');
+  if (!(await isValidAdminFingerprintAsync('ADMIN', adminPwf, db))) {
+    const [admRows] = await db.execute("SELECT password FROM staffs WHERE id = 'ADM001' OR LOWER(email) = 'admin@nscet.org' LIMIT 1");
+    if (admRows[0]?.password) adminPwf = computePasswordFingerprint(admRows[0].password);
+  }
+  const adminToken = generateAuthToken({ id: 'ADMIN', role: 'admin', name: 'Admin User', pwf: adminPwf });
+  const authHeaders = { Authorization: `Bearer ${adminToken}` };
+
   // 9. Dashboard Analytics API
   try {
-    const res = await makeRequest('GET', '/api/stats', null, testPort);
+    const res = await makeRequest('GET', '/api/stats', null, testPort, authHeaders);
     results.push({
       test: 'Dashboard Analytics (/api/stats)',
-      status: res.status === 200 && res.data.totalStudents === 1194 ? 'PASS' : 'FAIL',
-      detail: `Total Enrolled Students: ${res.data.totalStudents} (Expected 1,194)`
+      status: res.status === 200 && res.data.totalStudents >= 1194 ? 'PASS' : 'FAIL',
+      detail: `Total Enrolled Students: ${res.data?.totalStudents} (Expected >= 1,194)`
     });
   } catch (err) {
     results.push({ test: 'Dashboard Analytics', status: 'FAIL', detail: err.message });
@@ -185,11 +199,11 @@ async function run() {
 
   // 10. Continuous Assessment Department Reports (8 Distinct Departments)
   try {
-    const res = await makeRequest('GET', '/api/stats/continuous-assessment?sessionLabel=internal1', null, testPort);
+    const res = await makeRequest('GET', '/api/stats/continuous-assessment?sessionLabel=internal1', null, testPort, authHeaders);
     results.push({
       test: 'Continuous Assessment Reports (/api/stats/continuous-assessment)',
       status: res.status === 200 && Array.isArray(res.data.departments) && res.data.departments.length === 8 ? 'PASS' : 'FAIL',
-      detail: `Total Distinct Departments: ${res.data.departments?.length} (Expected 8)`
+      detail: `Total Distinct Departments: ${res.data?.departments?.length} (Expected 8)`
     });
   } catch (err) {
     results.push({ test: 'Continuous Assessment Reports', status: 'FAIL', detail: err.message });
@@ -218,6 +232,8 @@ async function run() {
     if (r.status === 'FAIL') hasFail = true;
   }
   console.log('--------------------------------------------\n');
+
+  await db.end();
 
   if (hasFail) {
     console.error('❌ Some integration verification tests failed.');

@@ -6,9 +6,15 @@ import {
   resolveActingStaff,
   getActiveDepartmentHod,
   canonicalizeDepartment,
-  isStaffClassIncharge
+  isStaffClassIncharge,
+  isPGClassEntity
 } from './marks.js';
 import { isApprovedCoordinatorClassRole } from './notifications.js';
+import { PG_PROGRAMMES, getPGProgrammeByClass } from '../../src/utils/academicProgrammes.js';
+import {
+  computeStudentStrength,
+  resolveHodNominalStrengthAuthorization
+} from '../utils/studentStrength.js';
 
 const router = express.Router();
 
@@ -425,6 +431,24 @@ router.get('/', async (req, res) => {
     // Year-wise Performance (I, II, III, IV) calculated from actual assessments & exams
     const yearPerf = await computeYearPerformance({ role, department, staffId });
 
+    let studentStrength = null;
+    if (ctx.isPrivileged) {
+      studentStrength = await computeStudentStrength(db, { isPrivileged: true });
+    } else if (role === 'hod' && department) {
+      studentStrength = await computeStudentStrength(db, { isPrivileged: false, hodDept: department });
+      totalStudents = studentStrength.overallStudents;
+    } else if (staffId) {
+      const [staffRows] = await db.execute(
+        'SELECT * FROM staffs WHERE id = ? LIMIT 1',
+        [staffId]
+      );
+      const hodAuth = await resolveHodNominalStrengthAuthorization(db, staffRows[0] || null);
+      if (hodAuth.authorized && hodAuth.hodDept) {
+        studentStrength = await computeStudentStrength(db, { isPrivileged: false, hodDept: hodAuth.hodDept });
+        totalStudents = studentStrength.overallStudents;
+      }
+    }
+
     res.json({
       totalStudents,
       totalSubjects,
@@ -437,6 +461,7 @@ router.get('/', async (req, res) => {
       performanceData:    monthly,
       subjectDistribution: subjectDist,
       yearPerformance:    yearPerf,
+      studentStrength
     });
   } catch (err) {
     if (err.status === 401 || err.status === 403) {
@@ -962,10 +987,8 @@ router.get('/continuous-assessment', async (req, res) => {
 
     for (const pg of pgDefs) {
       const progClasses = (allPgClasses || []).filter(c => {
-        if (pg.prodIds.includes(c.id)) return true;
-        const nameUpper = String(c.name || '').toUpperCase();
-        if (nameUpper.includes(pg.pattern) && (nameUpper.startsWith('ME') || nameUpper.includes('M.E.') || c.id.startsWith('ME'))) return true;
-        return false;
+        const matched = getPGProgrammeByClass(c);
+        return matched && matched.code === pg.code;
       });
 
       const progYears = [];
@@ -1149,13 +1172,9 @@ router.get('/continuous-assessment', async (req, res) => {
     const classResults = [];
 
     for (const c of allActiveClasses) {
-      // PG matching against pgDefs
-      const matchedPg = pgDefs.find(pg => {
-        if (pg.prodIds.includes(c.id)) return true;
-        const nameUpper = String(c.name || '').toUpperCase();
-        if (nameUpper.includes(pg.pattern) && (nameUpper.startsWith('ME') || nameUpper.includes('M.E.') || c.id.startsWith('ME'))) return true;
-        return false;
-      });
+      // PG matching strictly via authoritative getPGProgrammeByClass (never substring 'SE' on 'MECH - III Year - V Sem')
+      const matchedPgObj = getPGProgrammeByClass(c);
+      const matchedPg = matchedPgObj ? pgDefs.find(pg => pg.code === matchedPgObj.code) : null;
 
       const isPg = Boolean(matchedPg);
       const reg = isPg ? '2025' : (c.batch && parseInt(String(c.batch).slice(0, 4), 10) >= 2025 ? '2025' : '2021');
@@ -1943,6 +1962,298 @@ router.get('/assessment-status', async (req, res) => {
     }
     console.error('GET /stats/assessment-status error:', err);
     res.status(500).json({ error: 'Failed to fetch assessment status: ' + err.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET /api/stats/published-analysis?sessionLabel=internal1|internal2&regulation=all|2021|2025
+// Strictly aggregates HOD-approved & published declaration snapshots.
+// Retains last approved snapshot when publication_status = 'redeclaration_required'.
+// ─────────────────────────────────────────────────────────────
+router.get('/published-analysis', async (req, res) => {
+  try {
+    const ctx = await resolveStatsActingContext(req);
+    if (!ctx.isPrivileged) {
+      return res.status(403).json({ error: 'Forbidden: Principal, Vice Principal, or Admin access required.' });
+    }
+
+    const sessionLabel = String(req.query.sessionLabel || 'internal1').trim().toLowerCase() === 'internal2' ? 'internal2' : 'internal1';
+    const regRaw = String(req.query.regulation || 'all').trim();
+    const regulationFilter = (regRaw === '2021' || regRaw === '2025') ? regRaw : 'all';
+
+    let activePubs = [];
+    try {
+      const regClause = regulationFilter !== 'all' ? ' AND hds.regulation = ?' : '';
+      const params = regulationFilter !== 'all' ? [sessionLabel, regulationFilter] : [sessionLabel];
+      const [rows] = await db.execute(
+        `SELECT hds.id, hds.declaration_id, hds.subject_id, hds.class_id, hds.session_label,
+                hds.regulation, hds.department, hds.publication_status, hds.snapshot_version,
+                hds.published_at, hds.snapshot_json
+         FROM hod_declaration_subjects hds
+         WHERE hds.session_label = ? AND hds.is_active = 1${regClause}
+         ORDER BY hds.department ASC, hds.class_id ASC, hds.subject_id ASC`,
+        params
+      );
+      activePubs = rows || [];
+    } catch (err) {
+      if (err.code !== 'ER_NO_SUCH_TABLE' && err.errno !== 1146 && err.sqlState !== '42S02') throw err;
+    }
+
+    const [allClasses] = await db.execute(
+      `SELECT c.id, c.name, c.department, c.year_label, c.semester, c.section, c.batch,
+              COUNT(s.id) AS student_count
+       FROM classes c
+       LEFT JOIN students s ON s.class_id = c.id
+       GROUP BY c.id`
+    );
+
+    const parsedItems = activePubs.map(row => {
+      let snap = row.snapshot_json;
+      if (typeof snap === 'string') {
+        try { snap = JSON.parse(snap); } catch { snap = {}; }
+      }
+      return {
+        ...snap,
+        declarationId: row.declaration_id,
+        publicationStatus: row.publication_status,
+        redeclarationPending: row.publication_status === 'redeclaration_required',
+        snapshotVersion: row.snapshot_version,
+        publishedAt: row.published_at
+      };
+    });
+
+    const calcPct = (passed, denom) => (denom > 0 ? Number(((passed / denom) * 100).toFixed(2)) : null);
+    const aggBucket = (list) => {
+      const enrolled = list.reduce((s, x) => s + (Number(x.enrolledCount) || 0), 0);
+      const appeared = list.reduce((s, x) => s + (Number(x.appearedCount) || 0), 0);
+      const absent = list.reduce((s, x) => s + (Number(x.absentCount) || 0), 0);
+      const passed = list.reduce((s, x) => s + (Number(x.passedCount) || 0), 0);
+      const failed = list.reduce((s, x) => s + (Number(x.failedCount) || 0), 0);
+      const redeclCount = list.filter(x => x.redeclarationPending).length;
+      return {
+        subjectCount: list.length,
+        enrolled,
+        appeared,
+        absent,
+        passed,
+        failed,
+        passPercentage: list.length > 0 ? calcPct(passed, enrolled) : null,
+        redeclarationPendingCount: redeclCount
+      };
+    };
+
+    const ugItems = parsedItems.filter(x => x.owningUnit === 'UG');
+    const fyItems = parsedItems.filter(x => x.owningUnit === 'FIRST_YEAR');
+    const pgItems = parsedItems.filter(x => x.owningUnit === 'PG');
+
+    // 1. Regular UG Department-wise (II, III, IV Year ONLY)
+    const ugDeptNames = [
+      'Computer Science and Engineering',
+      'Information Technology',
+      'Artificial Intelligence and Data Science',
+      'Electronics and Communication Engineering',
+      'Electrical and Electronics Engineering',
+      'Mechanical Engineering',
+      'Civil Engineering'
+    ];
+    const departments = ugDeptNames.map(deptName => {
+      const deptItems = ugItems.filter(x => (canonicalizeDepartment(x.department) || x.department) === deptName);
+      const deptClasses = (allClasses || []).filter(c => !isPGClassEntity(c) && (canonicalizeDepartment(c.department) || c.department) === deptName);
+      const years = ['II', 'III', 'IV'].map(yr => {
+        const yClasses = deptClasses.filter(c => String(c.year_label || '').trim().toUpperCase() === yr);
+        const classStrength = yClasses.reduce((s, c) => s + (Number(c.student_count) || 0), 0);
+        const yrItems = deptItems.filter(x => String(x.yearLabel || '').toUpperCase() === yr);
+        const agg = aggBucket(yrItems);
+        return { year: yr, classStrength, registered: agg.enrolled > 0 ? agg.enrolled : classStrength, ...agg, subjects: yrItems };
+      });
+      const deptClassStrength = years.reduce((s, y) => s + y.classStrength, 0);
+      const deptAgg = aggBucket(deptItems);
+      return {
+        department: deptName,
+        classStrength: deptClassStrength,
+        registered: deptAgg.enrolled > 0 ? deptAgg.enrolled : deptClassStrength,
+        ...deptAgg,
+        years,
+        subjects: deptItems
+      };
+    });
+
+    // 2. First Year Separate Analysis (Class/Section-wise, never merging CSE-A & CSE-B)
+    const fyDbClasses = (allClasses || [])
+      .filter(c => !isPGClassEntity(c) && String(c.year_label || '').trim().toUpperCase() === 'I')
+      .sort((a, b) => getFirstYearSortWeight(a) - getFirstYearSortWeight(b));
+    const fyClassMap = new Map();
+    for (const c of fyDbClasses) {
+      fyClassMap.set(c.id, {
+        classId: c.id,
+        className: getFirstYearClassLabel(c),
+        rawClassName: c.name,
+        section: c.section,
+        department: c.department,
+        classStrength: Number(c.student_count) || 0,
+        items: []
+      });
+    }
+    for (const item of fyItems) {
+      if (!fyClassMap.has(item.classId)) {
+        fyClassMap.set(item.classId, {
+          classId: item.classId,
+          className: item.className,
+          rawClassName: item.className,
+          section: item.section,
+          department: item.department,
+          classStrength: Number(item.enrolledCount) || 0,
+          items: []
+        });
+      }
+      fyClassMap.get(item.classId).items.push(item);
+    }
+    const firstYearClasses = Array.from(fyClassMap.values()).map(c => {
+      const agg = aggBucket(c.items);
+      return {
+        classId: c.classId,
+        className: c.className,
+        rawClassName: c.rawClassName,
+        section: c.section,
+        department: c.department,
+        classStrength: c.classStrength,
+        registered: agg.enrolled > 0 ? agg.enrolled : c.classStrength,
+        ...agg,
+        subjects: c.items
+      };
+    });
+
+    // 3. PG Programmes Separate Analysis (Year I & Year II only, strictly matched via getPGProgrammeByClass)
+    const pgAnalysis = PG_PROGRAMMES.map(pg => {
+      const progClasses = (allClasses || []).filter(c => {
+        const matched = getPGProgrammeByClass(c);
+        return matched && matched.code === pg.code;
+      });
+      const progClassIds = new Set(progClasses.map(c => c.id));
+      const progItems = pgItems.filter(x => progClassIds.has(x.classId));
+      const years = ['I', 'II'].map(yr => {
+        const yClasses = progClasses.filter(c => {
+          const yl = String(c.year_label || '').trim().toUpperCase();
+          if (yl === 'I' || yl === 'II') return yl === yr;
+          return yr === 'I' ? (c.semester === 1 || c.semester === 2) : (c.semester === 3 || c.semester === 4);
+        });
+        const yClassIds = new Set(yClasses.map(c => c.id));
+        const yStrength = yClasses.reduce((s, c) => s + (Number(c.student_count) || 0), 0);
+        const yItems = progItems.filter(x => yClassIds.has(x.classId));
+        const actualSems = [...new Set(yClasses.map(c => c.semester).filter(Boolean))];
+        const hasRedecl = yItems.some(x => x.redeclarationPending);
+        let status = 'No Active Batch';
+        if (yClasses.length > 0 && yStrength > 0) {
+          if (hasRedecl) status = 'Re-declaration Pending';
+          else if (yItems.length > 0) status = 'Published Result Available';
+          else status = 'Session Not Started';
+        }
+        return {
+          yearLabel: yr,
+          semester: actualSems.length > 0 ? actualSems.join(', ') : (yr === 'I' ? '1' : '3'),
+          classStrength: yStrength,
+          status,
+          ...aggBucket(yItems),
+          subjects: yItems
+        };
+      });
+      const totalProgStrength = progClasses.reduce((s, c) => s + (Number(c.student_count) || 0), 0);
+      const hasRedecl = progItems.some(x => x.redeclarationPending);
+      let progStatus = 'No Active Batch';
+      if (totalProgStrength > 0) {
+        if (hasRedecl) progStatus = 'Re-declaration Pending';
+        else if (progItems.length > 0) progStatus = 'Published Result Available';
+        else progStatus = 'Session Not Started';
+      }
+      return {
+        programmeCode: pg.code,
+        programmeName: pg.name,
+        parentDepartment: pg.owningDepartment,
+        regulation: pg.regulation || '2025',
+        classStrength: totalProgStrength,
+        status: progStatus,
+        ...aggBucket(progItems),
+        years,
+        subjects: progItems
+      };
+    });
+
+    const ugSummary = aggBucket(ugItems);
+    const firstYearSummary = aggBucket(fyItems);
+    const pgSummary = aggBucket(pgItems);
+    const collegeOverall = aggBucket([...ugItems, ...fyItems, ...pgItems]);
+
+    res.json({
+      success: true,
+      sessionLabel,
+      regulation: regulationFilter,
+      summary: {
+        ugWithoutFirstYear: ugSummary,
+        firstYear: firstYearSummary,
+        ugCombined: aggBucket([...ugItems, ...fyItems]),
+        pg: pgSummary,
+        collegeOverall
+      },
+      departments,
+      firstYearAnalysis: {
+        summary: firstYearSummary,
+        classes: firstYearClasses
+      },
+      pgAnalysis,
+      publishedSubjects: parsedItems
+    });
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    console.error('GET /stats/published-analysis error:', err);
+    res.status(500).json({ error: 'Failed to load published result analysis.' });
+  }
+});
+
+// GET /api/stats/student-strength
+// Authoritative unique enrolled student strength (UG II-IV, First Year UG, PG, Overall)
+router.get('/student-strength', async (req, res) => {
+  try {
+    const authUser = getAuthenticatedUser(req);
+    if (!authUser || !authUser.id) {
+      return res.status(401).json({ error: 'Authentication required to access student strength.' });
+    }
+
+    const staff = await resolveActingStaff(db, authUser.id, authUser.pwf);
+    if (!staff) {
+      return res.status(403).json({ error: 'Unauthorized: User not found in staff registry.' });
+    }
+
+    const staffRole = String(staff.role || '').toLowerCase();
+    const isPrivileged = ['admin', 'principal', 'vice_principal'].includes(staffRole);
+
+    let hodDept = '';
+    if (!isPrivileged) {
+      const hodAuth = await resolveHodNominalStrengthAuthorization(db, staff);
+      if (!hodAuth.authorized) {
+        return res.status(403).json({
+          error: 'Access denied: Student strength overview is restricted to Principal, Vice Principal, Admin, and active HODs.'
+        });
+      }
+      hodDept = hodAuth.hodDept;
+    }
+
+    const strength = await computeStudentStrength(db, {
+      isPrivileged,
+      hodDept
+    });
+
+    res.json({
+      success: true,
+      ...strength
+    });
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    console.error('GET /stats/student-strength error:', err);
+    res.status(500).json({ error: 'Failed to compute student strength.' });
   }
 });
 

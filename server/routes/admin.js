@@ -2,7 +2,166 @@ import express from 'express';
 import db from '../db.js';
 import { getStaffMatchingKeys } from '../deduplicate_staff.js';
 
+import { canonicalizeDepartment } from './marks.js';
+
 const router = express.Router();
+
+const ADMIN_CANONICAL_TO_DEPT_CODE = {
+  'Information Technology': 'IT',
+  'Computer Science and Engineering': 'CSE',
+  'Artificial Intelligence and Data Science': 'AI&DS',
+  'Electrical and Electronics Engineering': 'EEE',
+  'Electronics and Communication Engineering': 'ECE',
+  'Mechanical Engineering': 'MECH',
+  'Civil Engineering': 'CIVIL',
+  'Science and Humanities': 'S&H'
+};
+
+function parseEffectiveFromDateTime(rawValue) {
+  if (rawValue === undefined || rawValue === null) return null;
+  const trimmed = String(rawValue).trim();
+  if (!trimmed) return null;
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const d = new Date(`${trimmed}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return null;
+    return `${trimmed} 00:00:00`;
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?/.test(trimmed)) {
+    const normalized = trimmed.replace('T', ' ').slice(0, 19);
+    const withSeconds = normalized.length === 16 ? `${normalized}:00` : normalized;
+    const d = new Date(withSeconds.replace(' ', 'T') + 'Z');
+    if (Number.isNaN(d.getTime())) return null;
+    return withSeconds;
+  }
+
+  return null;
+}
+
+async function syncHodAppointmentInTransaction(conn, {
+  primaryStaffId,
+  matchedStaffIds,
+  newRole,
+  newDepartment,
+  effectiveFrom,
+  notes
+}) {
+  try {
+    await conn.execute('SELECT 1 FROM department_hod_appointments LIMIT 1');
+  } catch (probeErr) {
+    if (probeErr && (probeErr.code === 'ER_NO_SUCH_TABLE' || probeErr.errno === 1146 || probeErr.sqlState === '42S02')) {
+      return { skipped: true, reason: 'MISSING_TABLE' };
+    }
+    throw probeErr;
+  }
+
+  const staffIds = Array.from(new Set((matchedStaffIds || [primaryStaffId]).filter(Boolean).map(String)));
+  if (staffIds.length === 0) return { skipped: true, reason: 'NO_STAFF_ID' };
+
+  const placeholders = staffIds.map(() => '?').join(', ');
+  const [activeForStaff] = await conn.execute(
+    `SELECT id, department_code, department_name, staff_id, effective_from
+     FROM department_hod_appointments
+     WHERE staff_id IN (${placeholders}) AND is_active = 1`,
+    staffIds
+  );
+
+  const targetRole = String(newRole || '').trim().toLowerCase();
+
+  if (targetRole !== 'hod') {
+    if (activeForStaff.length > 0) {
+      for (const appt of activeForStaff) {
+        await conn.execute(
+          `UPDATE department_hod_appointments
+           SET is_active = 0,
+               effective_to = GREATEST(effective_from, NOW()),
+               notes = COALESCE(?, notes)
+           WHERE id = ?`,
+          [notes || null, appt.id]
+        );
+      }
+      return { action: 'CLOSED', closedCount: activeForStaff.length };
+    }
+    return { action: 'NONE' };
+  }
+
+  const canonicalDept = canonicalizeDepartment(newDepartment);
+  const deptCode = canonicalDept ? ADMIN_CANONICAL_TO_DEPT_CODE[canonicalDept] : null;
+  if (!canonicalDept || !deptCode) {
+    const err = new Error('A valid canonical academic department is required when assigning the HOD role.');
+    err.status = 400;
+    throw err;
+  }
+
+  const sameDeptActive = activeForStaff.find(a => a.department_code === deptCode);
+  const otherDeptActive = activeForStaff.filter(a => a.department_code !== deptCode);
+
+  if (sameDeptActive && otherDeptActive.length === 0) {
+    return { action: 'UNCHANGED', appointmentId: sameDeptActive.id };
+  }
+
+  const parsedEffectiveFrom = parseEffectiveFromDateTime(effectiveFrom);
+  if (!parsedEffectiveFrom) {
+    const err = new Error('An institutionally approved effective date (effective_from) is required for new or changed HOD appointments.');
+    err.status = 400;
+    throw err;
+  }
+
+  for (const appt of otherDeptActive) {
+    await conn.execute(
+      `UPDATE department_hod_appointments
+       SET is_active = 0,
+           effective_to = GREATEST(effective_from, ?),
+           notes = COALESCE(?, notes)
+       WHERE id = ?`,
+      [parsedEffectiveFrom, notes || null, appt.id]
+    );
+  }
+
+  const [deptActiveRows] = await conn.execute(
+    `SELECT dha.id, dha.staff_id, s.name AS staff_name
+     FROM department_hod_appointments dha
+     LEFT JOIN staffs s ON s.id = dha.staff_id
+     WHERE dha.department_code = ? AND dha.is_active = 1`,
+    [deptCode]
+  );
+
+  const conflictingHod = (deptActiveRows || []).find(r => !staffIds.includes(String(r.staff_id)));
+  if (conflictingHod) {
+    const err = new Error(
+      `Department "${canonicalDept}" already has an active HOD (${conflictingHod.staff_name || conflictingHod.staff_id}). Close the existing HOD appointment before appointing a new HOD.`
+    );
+    err.status = 409;
+    throw err;
+  }
+
+  if (sameDeptActive) {
+    return { action: 'UNCHANGED', appointmentId: sameDeptActive.id };
+  }
+
+  const canonicalStaffId = String(activeForStaff[0]?.staff_id || primaryStaffId);
+  await conn.execute(
+    `INSERT INTO department_hod_appointments
+       (department_code, department_name, staff_id, effective_from, effective_to, is_active, notes)
+     VALUES (?, ?, ?, ?, NULL, 1, ?)`,
+    [
+      deptCode,
+      canonicalDept,
+      canonicalStaffId,
+      parsedEffectiveFrom,
+      notes || `Appointed via Admin Manage Staffs (${canonicalDept})`
+    ]
+  );
+
+  return {
+    action: otherDeptActive.length > 0 ? 'REASSIGNED' : 'APPOINTED',
+    departmentCode: deptCode,
+    departmentName: canonicalDept,
+    staffId: canonicalStaffId,
+    effectiveFrom: parsedEffectiveFrom
+  };
+}
 
 // ─────────────────────────────────────────────────────────────
 // GET /api/admin/staffs
@@ -29,30 +188,53 @@ router.get('/credentials', async (req, res) => {
     const [rows] = await db.execute(
       'SELECT id, name, short_name, designation, role, email, password, employee_id, department, is_password_changed FROM staffs ORDER BY name ASC'
     );
-    // Deduplicate by email so Manage Staffs displays a single unified entry per person
+
+    let activeApptByStaffId = new Map();
+    try {
+      const [apptRows] = await db.execute(
+        'SELECT staff_id, department_code, department_name, effective_from FROM department_hod_appointments WHERE is_active = 1'
+      );
+      for (const a of (apptRows || [])) {
+        activeApptByStaffId.set(String(a.staff_id), {
+          department_code: a.department_code,
+          department_name: a.department_name,
+          effective_from: a.effective_from
+        });
+      }
+    } catch (apptErr) {
+      if (!(apptErr && (apptErr.code === 'ER_NO_SUCH_TABLE' || apptErr.errno === 1146 || apptErr.sqlState === '42S02'))) {
+        throw apptErr;
+      }
+    }
+
+    // Deduplicate by email so Manage Staffs displays a single unified entry per person (never expose passwords)
     const seen = new Map();
-    rows.forEach(r => { if (!r.password) r.password = 'faculty123'; });
     rows.forEach(r => {
       const key = (r.email || '').toLowerCase().trim() || r.id;
+      const isDefault = !r.password || r.password === 'faculty123';
+      const hasCustom = Boolean(r.is_password_changed || !isDefault);
+      const appt = activeApptByStaffId.get(String(r.id)) || null;
+
       if (!seen.has(key)) {
-        seen.set(key, { ...r });
+        const { password: _omitted, ...safeRow } = r;
+        seen.set(key, {
+          ...safeRow,
+          is_default_password: isDefault,
+          has_custom_password: hasCustom,
+          active_hod_appointment: appt
+        });
       } else {
         const existing = seen.get(key);
-        // Prioritize any changed or non-default password so it reflects directly in Manage Staffs
-        const existingHasChanged = existing.is_password_changed || (existing.password && existing.password !== 'faculty123');
-        const rHasChanged = r.is_password_changed || (r.password && r.password !== 'faculty123');
-
-        if (rHasChanged && !existingHasChanged) {
-          existing.password = r.password;
-          existing.is_password_changed = (existing.is_password_changed || r.is_password_changed) ? 1 : 0;
-        } else if (r.is_password_changed) {
-          existing.is_password_changed = 1;
+        if (r.is_password_changed) existing.is_password_changed = 1;
+        if (hasCustom) {
+          existing.has_custom_password = true;
+          existing.is_default_password = false;
         }
-
         if (r.role === 'hod') existing.role = 'hod';
         if (r.employee_id && !existing.employee_id) existing.employee_id = r.employee_id;
         if (r.designation && !existing.designation) existing.designation = r.designation;
         if (r.department && !existing.department) existing.department = r.department;
+        if (appt && !existing.active_hod_appointment) existing.active_hod_appointment = appt;
       }
     });
     res.json(Array.from(seen.values()));
@@ -64,18 +246,22 @@ router.get('/credentials', async (req, res) => {
 
 // ─────────────────────────────────────────────────────────────
 // POST /api/admin/credentials
-// Create a new staff account credential
+// Create a new staff account credential (and HOD appointment if role === 'hod')
 // ─────────────────────────────────────────────────────────────
 router.post('/credentials', async (req, res) => {
+  const conn = await db.getConnection();
   try {
-    const { id, name, short_name, designation, email, password, role, employee_id, department } = req.body;
+    const { id, name, short_name, designation, email, password, role, employee_id, department, effective_from, appointment_notes } = req.body;
     if (!id || !name || !email) {
       return res.status(400).json({ error: 'Staff ID, Name, and Email are required.' });
     }
 
     const pwdValue = password || null;
+    const cleanRole = role || 'faculty';
 
-    await db.execute(
+    await conn.beginTransaction();
+
+    await conn.execute(
       `INSERT INTO staffs (id, name, short_name, designation, role, email, password, employee_id, department)
        VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 'faculty123'), ?, ?)
        ON DUPLICATE KEY UPDATE
@@ -83,13 +269,30 @@ router.post('/credentials', async (req, res) => {
          role=VALUES(role), email=VALUES(email),
          password=IF(VALUES(password) IS NOT NULL AND VALUES(password) != '', VALUES(password), password),
          employee_id=VALUES(employee_id), department=VALUES(department)`,
-      [id, name, short_name || null, designation || null, role || 'faculty', email, pwdValue, employee_id || null, department || null]
+      [id, name, short_name || null, designation || null, cleanRole, email, pwdValue, employee_id || null, department || null]
     );
 
-    res.status(201).json({ success: true, message: 'Staff credential saved successfully.' });
+    const hodSync = await syncHodAppointmentInTransaction(conn, {
+      primaryStaffId: id,
+      matchedStaffIds: [id],
+      newRole: cleanRole,
+      newDepartment: department,
+      effectiveFrom: effective_from,
+      notes: appointment_notes
+    });
+
+    await conn.commit();
+    res.status(201).json({
+      success: true,
+      message: 'Staff credential saved successfully.',
+      hodAppointment: hodSync
+    });
   } catch (err) {
+    await conn.rollback();
     console.error('POST /admin/credentials error:', err);
-    res.status(500).json({ error: err.message || 'Failed to save staff credential.' });
+    res.status(err.status || 500).json({ error: err.message || 'Failed to save staff credential.' });
+  } finally {
+    conn.release();
   }
 });
 
@@ -101,7 +304,7 @@ router.put('/credentials/:id', async (req, res) => {
   const conn = await db.getConnection();
   try {
     const { id } = req.params;
-    const { email, password, name, short_name, designation, role, employee_id, department } = req.body;
+    const { email, password, name, short_name, designation, role, employee_id, department, effective_from, appointment_notes } = req.body;
 
     if (!email) {
       return res.status(400).json({ error: 'Email address is required.' });
@@ -168,6 +371,20 @@ router.put('/credentials/:id', async (req, res) => {
 
     await conn.execute(sql, params);
 
+    // Collect all matched staff IDs (primary ID + email-synced duplicate rows)
+    let matchSql = 'SELECT id FROM staffs WHERE id = ?';
+    const matchParams = [id];
+    if (oldEmail) {
+      matchSql += " OR (LOWER(email) = ? AND email != '')";
+      matchParams.push(oldEmail);
+    }
+    if (newEmail && newEmail !== oldEmail) {
+      matchSql += " OR (LOWER(email) = ? AND email != '')";
+      matchParams.push(newEmail);
+    }
+    const [matchedRows] = await conn.execute(matchSql, matchParams);
+    const matchedStaffIds = Array.from(new Set([id, ...(matchedRows || []).map(r => r.id)].filter(Boolean).map(String)));
+
     // 3. If name changed and staff was class coordinator in any class, update classes table as well
     if (cleanName && oldStaff.name && oldStaff.name !== cleanName) {
       await conn.execute(
@@ -180,12 +397,26 @@ router.put('/credentials/:id', async (req, res) => {
       );
     }
 
+    // 4. Synchronize department_hod_appointments transactionally
+    const hodSync = await syncHodAppointmentInTransaction(conn, {
+      primaryStaffId: id,
+      matchedStaffIds,
+      newRole: cleanRole,
+      newDepartment: cleanDept,
+      effectiveFrom: effective_from,
+      notes: appointment_notes
+    });
+
     await conn.commit();
-    res.json({ success: true, message: 'Staff credentials and posting updated successfully across all records.' });
+    res.json({
+      success: true,
+      message: 'Staff credentials and posting updated successfully across all records.',
+      hodAppointment: hodSync
+    });
   } catch (err) {
     await conn.rollback();
     console.error('PUT /admin/credentials error:', err);
-    res.status(500).json({ error: err.message || 'Failed to update staff credentials.' });
+    res.status(err.status || 500).json({ error: err.message || 'Failed to update staff credentials.' });
   } finally {
     conn.release();
   }
@@ -209,6 +440,29 @@ router.delete('/credentials/:id', async (req, res) => {
 
     const staffEmail = (staffRows[0]?.email || '').trim().toLowerCase();
     const staffName = staffRows[0]?.name;
+
+    // Preserve historical HOD appointments (fk_dha_staff uses ON DELETE RESTRICT)
+    try {
+      const [idMatches] = staffEmail
+        ? await conn.execute('SELECT id FROM staffs WHERE id = ? OR (LOWER(email) = ? AND email != "")', [id, staffEmail])
+        : [[{ id }]];
+      const allIds = Array.from(new Set([id, ...(idMatches || []).map(r => r.id)].filter(Boolean).map(String)));
+      const ph = allIds.map(() => '?').join(', ');
+      const [apptHist] = await conn.execute(
+        `SELECT id FROM department_hod_appointments WHERE staff_id IN (${ph}) LIMIT 1`,
+        allIds
+      );
+      if (apptHist.length > 0) {
+        await conn.rollback();
+        return res.status(409).json({
+          error: 'Cannot delete a staff account with HOD appointment history. Change their role to Faculty instead to close the appointment and preserve audit history.'
+        });
+      }
+    } catch (histErr) {
+      if (!(histErr && (histErr.code === 'ER_NO_SUCH_TABLE' || histErr.errno === 1146 || histErr.sqlState === '42S02'))) {
+        throw histErr;
+      }
+    }
 
     // Safely reassign subjects to NULL so subject references don't fail
     await conn.execute('UPDATE subjects SET faculty_id = NULL WHERE faculty_id = ?', [id]);

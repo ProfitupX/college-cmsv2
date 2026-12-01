@@ -2,6 +2,7 @@ import express from 'express';
 import db from '../db.js';
 import { verifyAuthToken, computePasswordFingerprint, isValidAdminFingerprint, isValidAdminFingerprintAsync } from './auth.js';
 import { resolveAuthoritativeRegulation, resolveRegulationDetails } from '../../src/utils/regulationResolver.js';
+import { markPublishedSessionRedeclarationIfNeeded } from './declarations.js';
 import { canonicalizePersonName, isStaffClassIncharge } from '../utils/coordinatorMatch.js';
 
 export { canonicalizePersonName, isStaffClassIncharge };
@@ -35,6 +36,11 @@ function isFirstYearClass(cls) {
   return true;
 }
 
+// Canonicalize legacy staff ID aliases consistently across auth and marks authorization
+function normalizeLegacyStaffId(staffId) {
+  const trimmed = staffId === undefined || staffId === null ? '' : String(staffId).trim();
+  return trimmed === 'S_CHITRA' ? 'FAC002' : trimmed;
+}
 // Server-side authentication context resolver
 // Derives identity from server middleware context or verified HMAC-SHA256 Bearer token
 export function getAuthenticatedUser(req) {
@@ -69,7 +75,7 @@ export function getAuthenticatedUser(req) {
     const rawToken = authHeader.slice(7).trim();
     const verified = verifyAuthToken(rawToken);
     if (verified && verified.id) {
-      const canonicalId = (verified.id === 'S_CHITRA') ? 'FAC002' : verified.id;
+      const canonicalId = normalizeLegacyStaffId(verified.id);
       return {
         id: String(canonicalId),
         email: verified.email ? String(verified.email) : undefined,
@@ -105,7 +111,7 @@ export async function resolveActingStaff(database, userOrId, tokenFingerprintArg
 
   if (!userId) return null;
   const rawUid = String(userId).trim();
-  const uid = (rawUid === 'S_CHITRA') ? 'FAC002' : rawUid;
+  const uid = normalizeLegacyStaffId(rawUid);
 
   // Validate fingerprint presence
   if (!tokenFingerprint || typeof tokenFingerprint !== 'string' || !tokenFingerprint.trim()) {
@@ -956,12 +962,8 @@ router.post('/submit', async (req, res) => {
 
       // Check if class belongs to HOD's department or PG owning programme
       const isDeptClass = targetClass && isClassAuthorizedForHod(targetClass, hodDept);
-      const normalizeStaffId = (id) => {
-        const trimmed = id ? String(id).trim() : '';
-        return trimmed === 'S_CHITRA' ? 'FAC002' : trimmed;
-      };
-      const hodId = normalizeStaffId(actingStaff.id);
-      const assignedFacId = normalizeStaffId(subObj.faculty_id) || null;
+      const hodId = normalizeLegacyStaffId(actingStaff.id);
+      const assignedFacId = normalizeLegacyStaffId(subObj.faculty_id) || null;
       const isAssignedFaculty = Boolean(assignedFacId && assignedFacId === hodId);
 
       if (!isAssignedFaculty && !isDeptSubject && !isDeptClass) {
@@ -971,7 +973,7 @@ router.post('/submit', async (req, res) => {
 
       // Session owner validation: HOD can submit under the subject's assigned faculty or the HOD themselves
       if (staffId && String(staffId).trim()) {
-        const cleanStaffId = normalizeStaffId(staffId);
+        const cleanStaffId = normalizeLegacyStaffId(staffId);
 
         if (cleanStaffId !== hodId && (!assignedFacId || cleanStaffId !== assignedFacId)) {
           await conn.rollback();
@@ -1023,7 +1025,7 @@ router.post('/submit', async (req, res) => {
 
     const effInt1Hours = parseOptionalNonNegativeInt(req.body.int1Hours, parseOptionalNonNegativeInt(subObj.int1_hours, 30));
     const effInt2Hours = parseOptionalNonNegativeInt(req.body.int2Hours, parseOptionalNonNegativeInt(subObj.int2_hours, 30));
-    const effLabHours  = parseOptionalNonNegativeInt(req.body.labHours, parseOptionalNonNegativeInt(subObj.lab_hours, 0));
+    const effLabHours = parseOptionalNonNegativeInt(req.body.labHours, parseOptionalNonNegativeInt(subObj.lab_hours, 0));
 
     let sessionTotalHours = parseOptionalNonNegativeInt(totalHours, 0);
     if (sessionLabel === 'internal1') {
@@ -1551,6 +1553,15 @@ router.post('/submit', async (req, res) => {
       console.warn('marks_history audit log notice:', histErr.message);
     }
 
+    await markPublishedSessionRedeclarationIfNeeded(conn, {
+      subjectId,
+      classId,
+      sessionLabel,
+      actorId: actingStaff.id,
+      actorName: actingStaff.name,
+      reason: actionType === 'frozen' ? 'SESSION_REFROZEN' : 'MARKS_MODIFIED'
+    });
+
     await conn.commit();
 
     // 6. Notifications for Freeze action
@@ -1822,7 +1833,6 @@ router.get('/sessions/:id', async (req, res) => {
       subType === 'Lab' ||
       (subNameLower.includes('laboratory') && !['Lab-cum-Theory', 'Theory-cum-Lab', 'Lab cum Theory', 'Theory cum Lab'].includes(subType))
     );
-
     const rawSessTot = sessions[0]?.total_hours;
     const hasSessTot = rawSessTot !== null && rawSessTot !== undefined && rawSessTot !== '' && !Number.isNaN(parseInt(rawSessTot, 10));
     const subjectFallbackHours = sessLabel === 'internal2'
@@ -1975,7 +1985,7 @@ router.post('/unlock-session', async (req, res) => {
     await conn.beginTransaction();
 
     const [sessRows] = await conn.execute(
-      `SELECT ms.id, ms.subject_id, ms.class_id, ms.staff_id, ms.status, s.code, s.name, s.department AS sub_dept, s.class_id AS sub_class_id, s.faculty_id AS sub_faculty_id
+      `SELECT ms.id, ms.subject_id, ms.class_id, ms.staff_id, ms.session_label, ms.status, s.code, s.name, s.department AS sub_dept, s.class_id AS sub_class_id, s.faculty_id AS sub_faculty_id
        FROM marks_sessions ms
        LEFT JOIN subjects s ON s.id = ms.subject_id
        WHERE ms.id = ?`,
@@ -2062,6 +2072,14 @@ router.post('/unlock-session', async (req, res) => {
     }
 
     await conn.execute(`UPDATE marks_sessions SET status = 'draft', updated_at = NOW() WHERE id = ?`, [sessionId]);
+    await markPublishedSessionRedeclarationIfNeeded(conn, {
+      subjectId: session.subject_id,
+      classId: sessionClassId,
+      sessionLabel: session.session_label,
+      actorId: staff.id,
+      actorName: staff.name,
+      reason: 'SESSION_UNLOCKED'
+    });
     await conn.commit();
     res.json({ success: true, message: 'Sheet unlocked successfully.' });
   } catch (err) {
@@ -2500,6 +2518,17 @@ router.post('/approve-unlock', async (req, res) => {
        WHERE id = ?`,
       [newRequestStatus, staff.id, requestId]
     );
+
+    if (action === 'approve') {
+      await markPublishedSessionRedeclarationIfNeeded(conn, {
+        subjectId: reqData.subject_id,
+        classId: reqData.class_id,
+        sessionLabel: reqData.session_label,
+        actorId: staff.id,
+        actorName: staff.name,
+        reason: 'UNLOCK_APPROVED'
+      });
+    }
 
     await conn.commit();
 

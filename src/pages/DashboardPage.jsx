@@ -1024,6 +1024,50 @@ export default function DashboardPage() {
         sub: 'Active departments', color: '#22D3EE',
       },
     ];
+  } else if (user?.role === 'hod') {
+    const hodStr = data?.studentStrength || {};
+    const deptName = hodStr.department || user?.department || 'Department';
+    const isShHod = Boolean(
+      deptName &&
+      !deptName.toLowerCase().includes('computer') &&
+      !deptName.toLowerCase().includes('data') &&
+      (deptName.toLowerCase().includes('science') ||
+       deptName.toLowerCase().includes('humanities') ||
+       deptName.toLowerCase().includes('first year') ||
+       deptName.toLowerCase().includes('s&h'))
+    );
+    stats = [
+      ...(!isShHod ? [{
+        icon: Users, label: 'UG Students (II–IV)',
+        value: hodStr.ugStudents ?? 0,
+        sub: `${deptName} (II, III & IV Years)`, color: '#2563EB',
+      }] : []),
+      ...(isShHod || (hodStr.firstYearStudents ?? 0) > 0 ? [{
+        icon: Users, label: 'First Year Students',
+        value: hodStr.firstYearStudents ?? 0,
+        sub: `${deptName} (I Year UG)`, color: '#0D9488',
+      }] : []),
+      ...(hodStr.hasPgProgrammes || (hodStr.pgStudents ?? 0) > 0 ? [{
+        icon: Users, label: 'PG Students',
+        value: hodStr.pgStudents ?? 0,
+        sub: `${deptName} PG Programmes`, color: '#7C3AED',
+      }] : []),
+      {
+        icon: Users, label: 'Department Overall Students',
+        value: hodStr.overallStudents ?? (data?.totalStudents ?? 0),
+        sub: `${deptName} Total Enrolled`, color: '#800000',
+      },
+      {
+        icon: BookOpen, label: subjectLabel,
+        value: subjectValue,
+        sub: subjectSubtext, color: '#22D3EE',
+      },
+      {
+        icon: AlertCircle, label: 'Pending Drafts',
+        value: data?.pendingSubmissions ?? 0,
+        sub: 'Awaiting submission', color: '#F59E0B',
+      },
+    ];
   } else {
     stats = [
       {
