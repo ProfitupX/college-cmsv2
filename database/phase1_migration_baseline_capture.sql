@@ -114,8 +114,7 @@ BEGIN
     FROM information_schema.PROCESSLIST
     WHERE (DB = 'college_cms_verify' OR DB IS NULL)
       AND ID <> CONNECTION_ID()
-      AND COMMAND NOT IN ('Binlog Dump', 'Daemon')
-      AND USER NOT IN ('event_scheduler', 'system user');
+      AND COMMAND <> 'Binlog Dump';
 
     IF v_active_clients > 0 THEN
         SIGNAL SQLSTATE '45000'
@@ -293,7 +292,7 @@ BEGIN
     FROM `migration_baseline_record_hashes` b
     LEFT JOIN students s ON b.record_pk = CAST(s.id AS CHAR)
     WHERE b.table_name = 'students' AND b.migration_run_id = @run_id
-      AND (s.id IS NULL OR b.record_hash <> SHA2(JSON_ARRAY(s.id, s.s_no, s.roll_no, s.name, s.class_id, s.department), 256));
+      AND (s.id IS NULL OR b.record_hash <> SHA2(JSON_ARRAY(s.id, s.roll_no, s.name, s.department, s.current_semester, s.status), 256));
 
     IF v_hash_mismatches > 0 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Row hash mismatch detected on students table.';
@@ -400,7 +399,7 @@ BEGIN
 
         -- 5. Re-raise exception to abort execution immediately
         SIGNAL SQLSTATE '45000'
-        SET MESSAGE_TEXT = 'FATAL BASELINE CAPTURE FAILURE: Transaction aborted and rolled back. Recorded in migration_baseline_capture_status.';
+        SET MESSAGE_TEXT = 'FATAL BASELINE CAPTURE FAILURE: Transaction aborted and rolled back. Failure status reliably recorded in migration_baseline_capture_status.';
     END;
 
     -- Initiate Single Consistent Snapshot Transaction
@@ -409,10 +408,10 @@ BEGIN
 
     -- ---------------------------------------------------------------------------------
     -- CAPTURE TABLE 1: students (Baseline: 1,194 unique physical student profiles)
-    -- Monitored Selected Columns: id, s_no, roll_no, name, class_id, department
+    -- Monitored Selected Columns: id, roll_no, name, department, current_semester, status
     -- ---------------------------------------------------------------------------------
     INSERT INTO `migration_baseline_record_hashes` (`table_name`, `record_pk`, `record_hash`, `captured_at`, `migration_run_id`)
-    SELECT 'students', CAST(id AS CHAR), SHA2(JSON_ARRAY(id, s_no, roll_no, name, class_id, department), 256), @captured_at, @run_id
+    SELECT 'students', CAST(id AS CHAR), SHA2(JSON_ARRAY(id, roll_no, name, department, current_semester, status), 256), @captured_at, @run_id
     FROM `students`;
 
     INSERT INTO `migration_baseline_metrics` (`metric_name`, `table_name`, `row_count`, `min_pk`, `max_pk`, `baseline_captured_at`, `migration_run_id`, `authorization_signoff`)

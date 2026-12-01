@@ -118,7 +118,7 @@ Before executing any mutating SQL script (`baseline_capture.sql`, `database_migr
 
 ### 4.1 Selected-Column Checksums Scope (Explicit Columns Monitored)
 The baseline capture establishes a high-fidelity cryptographic integrity gate over the following explicit columns:
-- **`students`**: `id, s_no, roll_no, name, class_id, department`
+- **`students`**: `id, roll_no, name, department, current_semester, status`
 - **`student_enrollments`**: `id, student_id, academic_year_id, class_id, semester, attempt_number, transfer_sequence, status, entry_type, is_current, is_verified_entry`
 - **`classes`**: `id, name, department, semester, year_label, section, academic_year, batch`
 - **`marks_sessions`**: `id, subject_id, class_id, staff_id, session_label, total_max, status, avg_score, student_count`

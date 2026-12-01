@@ -85,7 +85,7 @@ SELECT
             SELECT COUNT(*) FROM migration_baseline_record_hashes b
             LEFT JOIN students s ON b.record_pk = CAST(s.id AS CHAR)
             WHERE b.table_name = 'students'
-              AND (s.id IS NULL OR b.record_hash <> SHA2(JSON_ARRAY(s.id, s.s_no, s.roll_no, s.name, s.class_id, s.department), 256))
+              AND (s.id IS NULL OR b.record_hash <> SHA2(JSON_ARRAY(s.id, s.roll_no, s.name, s.department, s.current_semester, s.status), 256))
         ),
         ' | Additional: ', (
             SELECT COUNT(*) FROM students s
@@ -102,7 +102,7 @@ SELECT
             SELECT COUNT(*) FROM migration_baseline_record_hashes b
             LEFT JOIN students s ON b.record_pk = CAST(s.id AS CHAR)
             WHERE b.table_name = 'students'
-              AND (s.id IS NULL OR b.record_hash <> SHA2(JSON_ARRAY(s.id, s.s_no, s.roll_no, s.name, s.class_id, s.department), 256))
+              AND (s.id IS NULL OR b.record_hash <> SHA2(JSON_ARRAY(s.id, s.roll_no, s.name, s.department, s.current_semester, s.status), 256))
         ) > 0
             THEN 'FAIL: One or more baseline student records modified or missing'
         WHEN (
@@ -673,7 +673,7 @@ SELECT
             SELECT COUNT(*) FROM migration_baseline_record_hashes b
             LEFT JOIN students s ON b.record_pk = CAST(s.id AS CHAR)
             WHERE b.table_name = 'students'
-              AND (s.id IS NULL OR b.record_hash <> SHA2(JSON_ARRAY(s.id, s.s_no, s.roll_no, s.name, s.class_id, s.department), 256))
+              AND (s.id IS NULL OR b.record_hash <> SHA2(JSON_ARRAY(s.id, s.roll_no, s.name, s.department, s.current_semester, s.status), 256))
           ) > 0
           OR (
             SELECT COUNT(*) FROM students s

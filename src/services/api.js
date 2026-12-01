@@ -538,18 +538,6 @@ export const notificationsAPI = {
 
 export const settingsAPI = {
   getActiveCycle: () => get('/settings/active-cycle'),
-  getAcademicYears: () => get('/settings/academic-years'),
-  createAcademicYear: (data) => post('/settings/academic-years', data),
-  setCurrentAcademicYear: (ayId, payload = {}) => patch(`/settings/academic-years/${ayId}/current`, payload),
-  generateCycles: (ayId) => post(`/settings/academic-years/${ayId}/generate-cycles`),
-  getCycles: (academicYearId) => get(`/settings/cycles${academicYearId ? `?academicYearId=${academicYearId}` : ''}`),
-  updateCycleStatus: (id, status, overridePayload = {}) => patch(`/settings/cycles/${id}/status`, { status, ...overridePayload }),
-  reopenCycle: (id, payload, confirm = true) => {
-    const body = typeof payload === 'string'
-      ? { reason: payload, confirm }
-      : { confirm: payload?.confirm ?? confirm, ...payload };
-    return post(`/settings/cycles/${id}/reopen`, body);
-  },
   getDeadline: () => get('/settings/marks_entry_deadline'),
   setDeadline: (dateStr) => post('/settings/marks_entry_deadline', { value: dateStr }),
   getEnv: () => get('/settings/env'),

@@ -7,15 +7,13 @@
     "dev": "vite --host",
     "verify": "node scripts/verify_build.cjs",
     "test:smoke": "node scripts/smoke_test.cjs",
-    "test:sequence": "node scripts/test_sequence_override.cjs",
-    "prebuild": "npm run verify && npm run test:smoke && npm run test:sequence",
+    "prebuild": "npm run verify && npm run test:smoke",
     "build": "vite build",
     "lint": "oxlint",
     "preview": "vite preview",
     "clean:tasks": "powershell -ExecutionPolicy Bypass -File scripts/kill_orphaned_tasks.ps1",
     "server": "node --watch server/index.js --env-file=server/.env",
-    "server:start": "node server/index.js --env-file=server/.env",
-    "test:server:phase2": "node --env-file=server/.env.phase2-test server/index.js"
+    "server:start": "node server/index.js --env-file=server/.env"
   },
   "dependencies": {
     "exceljs": "^4.4.0",
