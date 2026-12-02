@@ -78,6 +78,25 @@ export default function NominalRollPage() {
     );
   }, [activeStudents, search]);
 
+  const exportStrengthSummary = useMemo(() => {
+    const groupCount = (keyFn) => {
+      const counts = new Map();
+      displayedStudents.forEach(student => {
+        const label = keyFn(student);
+        counts.set(label, (counts.get(label) || 0) + 1);
+      });
+      return Array.from(counts.entries()).map(([label, count]) => ({ label, count }));
+    };
+
+    return {
+      total: displayedStudents.length,
+      byDepartment: groupCount(s => s.department || 'Unassigned'),
+      byProgramme: groupCount(s => s.programme || 'Unassigned'),
+      byYear: groupCount(s => `${s.isPG ? 'PG ' : 'UG '}Year ${s.yearOfStudy || '?'}`),
+      byClass: groupCount(s => s.className || s.classId || 'Unassigned')
+    };
+  }, [displayedStudents]);
+
   const handleDownloadPDF = () => {
     if (!data) return;
     const doc = new jsPDF('l', 'mm', 'a4');
@@ -115,10 +134,10 @@ export default function NominalRollPage() {
       startY: 22,
       head: [['Category / Group', 'Student Strength']],
       body: [
-        ...(data.strengthSummary?.byDepartment || []).map(r => [`Department: ${r.label}`, r.count]),
-        ...(data.strengthSummary?.byProgramme || []).map(r => [`Programme: ${r.label}`, r.count]),
-        ...(data.strengthSummary?.byYear || []).map(r => [r.label, r.count]),
-        ['Total Strength', data.strengthSummary?.total ?? displayedStudents.length]
+        ...exportStrengthSummary.byDepartment.map(r => [`Department: ${r.label}`, r.count]),
+        ...exportStrengthSummary.byProgramme.map(r => [`Programme: ${r.label}`, r.count]),
+        ...exportStrengthSummary.byYear.map(r => [r.label, r.count]),
+        ['Total Strength', exportStrengthSummary.total]
       ],
       styles: { fontSize: 8.5, cellPadding: 2.5 },
       headStyles: { fillColor: [128, 0, 0], textColor: [255, 255, 255] }
@@ -150,11 +169,11 @@ export default function NominalRollPage() {
     const wsSum = wb.addWorksheet('Strength Summary');
     wsSum.addRow(['Group', 'Label', 'Strength']);
     wsSum.getRow(1).font = { bold: true };
-    (data.strengthSummary?.byDepartment || []).forEach(r => wsSum.addRow(['Department', r.label, r.count]));
-    (data.strengthSummary?.byProgramme || []).forEach(r => wsSum.addRow(['Programme', r.label, r.count]));
-    (data.strengthSummary?.byYear || []).forEach(r => wsSum.addRow(['Year', r.label, r.count]));
-    (data.strengthSummary?.byClass || []).forEach(r => wsSum.addRow(['Class', r.label, r.count]));
-    wsSum.addRow(['Overall', 'Total', data.strengthSummary?.total ?? 0]);
+    exportStrengthSummary.byDepartment.forEach(r => wsSum.addRow(['Department', r.label, r.count]));
+    exportStrengthSummary.byProgramme.forEach(r => wsSum.addRow(['Programme', r.label, r.count]));
+    exportStrengthSummary.byYear.forEach(r => wsSum.addRow(['Year', r.label, r.count]));
+    exportStrengthSummary.byClass.forEach(r => wsSum.addRow(['Class', r.label, r.count]));
+    wsSum.addRow(['Overall', 'Total', exportStrengthSummary.total]);
 
     const buffer = await wb.xlsx.writeBuffer();
     const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
