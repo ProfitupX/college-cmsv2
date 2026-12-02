@@ -129,13 +129,13 @@ const mockDbHandler = async (sql, params = []) => {
 
   if (/SELECT .* FROM staffs WHERE id = "PRN001"/i.test(normSql) ||
       (/SELECT .* FROM staffs WHERE.*LOWER\(email\).*principal@nscet\.org/i.test(normSql) && !/password = \?/i.test(normSql))) {
-    const prin = mockStaffs.find(s => s.id === 'PRN001' || s.email === 'principal@nscet.org');
+    const prin = mockStaffs.find(s => s.id === 'PRN001' || (s.email === 'principal@nscet.org' && s.role === 'principal'));
     return prin ? [[{ ...prin }]] : [[]];
   }
 
   if (/SELECT .* FROM staffs WHERE id = "VPN001"/i.test(normSql) ||
       (/SELECT .* FROM staffs WHERE.*LOWER\(email\).*vp_academic@nscet\.org/i.test(normSql) && !/password = \?/i.test(normSql))) {
-    const vp = mockStaffs.find(s => s.id === 'VPN001' || s.email === 'vp_academic@nscet.org');
+    const vp = mockStaffs.find(s => s.id === 'VPN001' || (s.email === 'vp_academic@nscet.org' && s.role === 'vice_principal'));
     return vp ? [[{ ...vp }]] : [[]];
   }
 
@@ -554,6 +554,38 @@ async function runTests() {
     assert(isDevMasterKeyActive() === true, 'Explicit DEV_MASTER_KEY is active in non-production');
     assert(isValidDevMasterKey('ExplicitDevKeyOnlyForTesting123!') === true, 'Configured DEV_MASTER_KEY is accepted in development');
     assert(isValidDevMasterKey('NscetDev@2026!') === false, 'Old hardcoded password NscetDev@2026! is NEVER accepted');
+
+    // 10E: Executive login rejects empty DB password even when DEV_MASTER_KEY is active,
+    //      while allowing DEV_MASTER_KEY in non-production when a DB password exists
+    const devMasterPrinValidDb = await makeRequest('POST', '/api/auth/login', {
+      email: 'principal@nscet.org',
+      password: 'ExplicitDevKeyOnlyForTesting123!'
+    });
+    assert(devMasterPrinValidDb.status === 200, 'Principal login with DEV_MASTER_KEY succeeds in development when DB password exists');
+
+    const prinRecord = mockStaffs.find(s => s.id === 'PRN001');
+    const vpRecord = mockStaffs.find(s => s.id === 'VPN001');
+    const origPrinPwd = prinRecord.password;
+    const origVpPwd = vpRecord.password;
+    try {
+      prinRecord.password = '';
+      vpRecord.password = '';
+
+      const emptyPrinDevKeyRes = await makeRequest('POST', '/api/auth/login', {
+        email: 'principal@nscet.org',
+        password: 'ExplicitDevKeyOnlyForTesting123!'
+      });
+      assert(emptyPrinDevKeyRes.status === 401, 'Principal login rejected (HTTP 401) when DB password is empty even with DEV_MASTER_KEY');
+
+      const emptyVpDevKeyRes = await makeRequest('POST', '/api/auth/login', {
+        email: 'vp_academic@nscet.org',
+        password: 'ExplicitDevKeyOnlyForTesting123!'
+      });
+      assert(emptyVpDevKeyRes.status === 401, 'Vice Principal login rejected (HTTP 401) when DB password is empty even with DEV_MASTER_KEY');
+    } finally {
+      prinRecord.password = origPrinPwd;
+      vpRecord.password = origVpPwd;
+    }
 
     // Reset environment variables back
     delete process.env.DEV_MASTER_KEY;
