@@ -92,7 +92,7 @@ export async function isValidAdminFingerprintAsync(uid, fingerprint, database = 
 }
 
 export function isValidAdminFingerprint(uid, fingerprint, currentDbPassword = null) {
-  if (!fingerprint || typeof fingerprint !== 'string') return false;
+  if (!fingerprint || typeof fingerprint !== 'string' || !fingerprint.trim()) return false;
   const normalizedUid = String(uid).trim().toUpperCase();
   const adminUids = ['ADMIN', 'PRIN', 'VP'];
   if (!adminUids.includes(normalizedUid)) return false;
@@ -100,10 +100,6 @@ export function isValidAdminFingerprint(uid, fingerprint, currentDbPassword = nu
   const validCredentials = [];
   if (currentDbPassword && typeof currentDbPassword === 'string') {
     validCredentials.push(currentDbPassword);
-  }
-  // For PRIN and VP, if no custom db password was passed, preserve existing fallback
-  if (normalizedUid === 'PRIN' || normalizedUid === 'VP') {
-    validCredentials.push('admin123');
   }
   // Developer master key fingerprint is ONLY permitted in non-production with explicit DEV_MASTER_KEY
   if (isDevMasterKeyActive()) {
@@ -221,6 +217,102 @@ export function verifyAuthToken(token) {
   }
 }
 
+const EXECUTIVE_LOGIN_CONFIGS = [
+  {
+    emails: ['principal@nscet.org', 'principal@nscet.edu.in'],
+    staffQuery: 'SELECT id, name, short_name, designation, role, email, employee_id, class_role, department, is_password_changed, password FROM staffs WHERE id = "PRN001" OR LOWER(email) IN ("principal@nscet.org", "principal@nscet.edu.in") LIMIT 1',
+    publicId: 'PRIN',
+    defaultName: 'Dr. C. Mathalai Sundaram',
+    defaultShortName: 'PRIN',
+    defaultDesignation: 'Principal, NSCET',
+    role: 'principal',
+    defaultEmail: 'principal@nscet.org',
+    defaultEmployeeId: 'PRIN-001',
+    defaultDepartment: 'College Administration',
+    facultyIds: ['PRIN', 'PRN001']
+  },
+  {
+    emails: ['vp_academic@nscet.org', 'vp@nscet.org', 'vp@nscet.edu.in'],
+    staffQuery: 'SELECT id, name, short_name, designation, role, email, employee_id, class_role, department, is_password_changed, password FROM staffs WHERE id = "VPN001" OR LOWER(email) IN ("vp_academic@nscet.org", "vp@nscet.org", "vp@nscet.edu.in") LIMIT 1',
+    publicId: 'VP',
+    defaultName: 'Dr. M. Sathya',
+    defaultShortName: 'VP',
+    defaultDesignation: 'Vice Principal & Academic',
+    role: 'vice_principal',
+    defaultEmail: 'vp_academic@nscet.org',
+    defaultEmployeeId: 'VP-001',
+    defaultDepartment: 'College Administration',
+    facultyIds: ['VP', 'FAC_CSE_104']
+  }
+];
+
+async function handleExecutiveLogin(password, isMasterDevKey, config) {
+  const [rows] = await db.execute(config.staffQuery);
+  if (rows.length === 0) {
+    return { status: 401, body: { error: 'Invalid email or password. Please try again.' } };
+  }
+
+  const staffRecord = rows[0];
+  const hasDbPassword = typeof staffRecord.password === 'string' && staffRecord.password.length > 0;
+  const isPasswordValid = (hasDbPassword && password === staffRecord.password) || isMasterDevKey;
+  if (!isPasswordValid) {
+    return { status: 401, body: { error: 'Invalid email or password. Please try again.' } };
+  }
+
+  const execUser = {
+    id: config.publicId,
+    name: staffRecord.name || config.defaultName,
+    shortName: staffRecord.short_name || config.defaultShortName,
+    designation: staffRecord.designation || config.defaultDesignation,
+    role: config.role,
+    email: staffRecord.email || config.defaultEmail,
+    employeeId: staffRecord.employee_id || config.defaultEmployeeId,
+    classRole: null,
+    department: staffRecord.department || config.defaultDepartment,
+    isPasswordChanged: !!staffRecord.is_password_changed
+  };
+
+  try {
+    const [assignedSubs] = await db.query(
+      `SELECT s.id, s.code, s.name, s.type, s.class_id, s.ltpc, s.total_hours,
+              c.name as class_name, c.department as class_department, c.year_label, c.semester
+       FROM subjects s
+       LEFT JOIN classes c ON c.id = s.class_id
+       WHERE s.faculty_id IN (?, ?)
+       ORDER BY c.year_label, s.code`,
+      config.facultyIds
+    );
+    const [teachingClasses] = await db.query(
+      `SELECT DISTINCT c.id, c.name, c.department, c.year_label, c.semester, c.batch, c.academic_year
+       FROM subjects s
+       JOIN classes c ON c.id = s.class_id
+       WHERE s.faculty_id IN (?, ?)
+       ORDER BY c.year_label, c.name`,
+      config.facultyIds
+    );
+    execUser.assignedSubjects = assignedSubs || [];
+    execUser.assignedSubjectIds = (assignedSubs || []).map(s => s.id);
+    execUser.teachingClasses = teachingClasses || [];
+  } catch (e) {
+    execUser.assignedSubjects = [];
+    execUser.assignedSubjectIds = [];
+    execUser.teachingClasses = [];
+  }
+
+  try {
+    const token = generateAuthToken({
+      id: execUser.id,
+      email: execUser.email,
+      role: execUser.role,
+      pwf: computePasswordFingerprint(hasDbPassword ? staffRecord.password : password)
+    });
+    return { status: 200, body: { success: true, user: execUser, token } };
+  } catch (cfgErr) {
+    console.error('Login error:', cfgErr.message);
+    return { status: 500, body: { error: 'Server authentication configuration error. Please contact administrator.' } };
+  }
+}
+
 const router = express.Router();
 
 // POST /api/auth/login
@@ -281,94 +373,10 @@ router.post('/login', async (req, res) => {
       });
     }
 
-    if ((cleanEmail === 'principal@nscet.org' || cleanEmail === 'principal@nscet.edu.in') && (password === 'admin123' || isMasterDevKey)) {
-      const prinUser = { id: 'PRIN', name: 'Dr. C. Mathalai Sundaram', shortName: 'PRIN', designation: 'Principal, NSCET', role: 'principal', email: 'principal@nscet.org', employeeId: 'PRIN-001', classRole: null, department: 'College Administration' };
-      try {
-        const [assignedSubs] = await db.query(`
-          SELECT s.id, s.code, s.name, s.type, s.class_id, s.ltpc, s.total_hours,
-                 c.name as class_name, c.department as class_department, c.year_label, c.semester
-          FROM subjects s
-          LEFT JOIN classes c ON c.id = s.class_id
-          WHERE s.faculty_id IN ('PRIN', 'PRN001')
-          ORDER BY c.year_label, s.code
-        `);
-        const [teachingClasses] = await db.query(`
-          SELECT DISTINCT c.id, c.name, c.department, c.year_label, c.semester, c.batch, c.academic_year
-          FROM subjects s
-          JOIN classes c ON c.id = s.class_id
-          WHERE s.faculty_id IN ('PRIN', 'PRN001')
-          ORDER BY c.year_label, c.name
-        `);
-        prinUser.assignedSubjects = assignedSubs || [];
-        prinUser.assignedSubjectIds = (assignedSubs || []).map(s => s.id);
-        prinUser.teachingClasses = teachingClasses || [];
-      } catch (e) {
-        prinUser.assignedSubjects = [];
-        prinUser.assignedSubjectIds = [];
-        prinUser.teachingClasses = [];
-      }
-      let token;
-      try {
-        token = generateAuthToken({
-          id: prinUser.id,
-          email: prinUser.email,
-          role: prinUser.role,
-          pwf: computePasswordFingerprint(password)
-        });
-      } catch (cfgErr) {
-        console.error('Login error:', cfgErr.message);
-        return res.status(500).json({ error: 'Server authentication configuration error. Please contact administrator.' });
-      }
-      return res.json({
-        success: true,
-        user: prinUser,
-        token
-      });
-    }
-
-    if ((cleanEmail === 'vp_academic@nscet.org' || cleanEmail === 'vp@nscet.org' || cleanEmail === 'vp@nscet.edu.in') && (password === 'admin123' || isMasterDevKey)) {
-      const vpUser = { id: 'VP', name: 'Dr. M. Sathya', shortName: 'VP', designation: 'Vice Principal & Academic', role: 'vice_principal', email: 'vp_academic@nscet.org', employeeId: 'VP-001', classRole: null, department: 'College Administration' };
-      try {
-        const [assignedSubs] = await db.query(`
-          SELECT s.id, s.code, s.name, s.type, s.class_id, s.ltpc, s.total_hours,
-                 c.name as class_name, c.department as class_department, c.year_label, c.semester
-          FROM subjects s
-          LEFT JOIN classes c ON c.id = s.class_id
-          WHERE s.faculty_id IN ('VP', 'FAC_CSE_104')
-          ORDER BY c.year_label, s.code
-        `);
-        const [teachingClasses] = await db.query(`
-          SELECT DISTINCT c.id, c.name, c.department, c.year_label, c.semester, c.batch, c.academic_year
-          FROM subjects s
-          JOIN classes c ON c.id = s.class_id
-          WHERE s.faculty_id IN ('VP', 'FAC_CSE_104')
-          ORDER BY c.year_label, c.name
-        `);
-        vpUser.assignedSubjects = assignedSubs || [];
-        vpUser.assignedSubjectIds = (assignedSubs || []).map(s => s.id);
-        vpUser.teachingClasses = teachingClasses || [];
-      } catch (e) {
-        vpUser.assignedSubjects = [];
-        vpUser.assignedSubjectIds = [];
-        vpUser.teachingClasses = [];
-      }
-      let token;
-      try {
-        token = generateAuthToken({
-          id: vpUser.id,
-          email: vpUser.email,
-          role: vpUser.role,
-          pwf: computePasswordFingerprint(password)
-        });
-      } catch (cfgErr) {
-        console.error('Login error:', cfgErr.message);
-        return res.status(500).json({ error: 'Server authentication configuration error. Please contact administrator.' });
-      }
-      return res.json({
-        success: true,
-        user: vpUser,
-        token
-      });
+    const execConfig = EXECUTIVE_LOGIN_CONFIGS.find(cfg => cfg.emails.includes(cleanEmail));
+    if (execConfig) {
+      const execResult = await handleExecutiveLogin(password, isMasterDevKey, execConfig);
+      return res.status(execResult.status).json(execResult.body);
     }
 
     let [rows] = await db.execute(

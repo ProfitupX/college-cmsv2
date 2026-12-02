@@ -68,7 +68,7 @@ const mockStaffs = [
     role: 'principal',
     email: 'principal@nscet.org',
     employee_id: 'PRIN-001',
-    password: 'admin123',
+    password: 'PrincipalDbPass#2026',
     class_role: null,
     department: 'College Administration',
     is_password_changed: 0
@@ -81,7 +81,7 @@ const mockStaffs = [
     role: 'vice_principal',
     email: 'vp_academic@nscet.org',
     employee_id: 'EXE-002',
-    password: 'admin123',
+    password: 'VpDbPass#2026',
     class_role: null,
     department: 'Academic Administration',
     is_password_changed: 0
@@ -120,11 +120,23 @@ let writeCount = 0;
 const mockDbHandler = async (sql, params = []) => {
   const normSql = sql.trim().replace(/\s+/g, ' ');
 
-  // 1. SELECT from staffs for Admin login / resolution
+  // 1. SELECT from staffs for Admin / Principal / VP login / resolution
   if (/SELECT .* FROM staffs WHERE id = "ADM001"/i.test(normSql) ||
       (/SELECT .* FROM staffs WHERE.*LOWER\(email\).*admin@nscet\.org/i.test(normSql) && !/password = \?/i.test(normSql))) {
     const admin = mockStaffs.find(s => s.id === 'ADM001' || s.email === 'admin@nscet.org');
     return admin ? [[{ ...admin }]] : [[]];
+  }
+
+  if (/SELECT .* FROM staffs WHERE id = "PRN001"/i.test(normSql) ||
+      (/SELECT .* FROM staffs WHERE.*LOWER\(email\).*principal@nscet\.org/i.test(normSql) && !/password = \?/i.test(normSql))) {
+    const prin = mockStaffs.find(s => s.id === 'PRN001' || s.email === 'principal@nscet.org');
+    return prin ? [[{ ...prin }]] : [[]];
+  }
+
+  if (/SELECT .* FROM staffs WHERE id = "VPN001"/i.test(normSql) ||
+      (/SELECT .* FROM staffs WHERE.*LOWER\(email\).*vp_academic@nscet\.org/i.test(normSql) && !/password = \?/i.test(normSql))) {
+    const vp = mockStaffs.find(s => s.id === 'VPN001' || s.email === 'vp_academic@nscet.org');
+    return vp ? [[{ ...vp }]] : [[]];
   }
 
   // 2. SELECT from staffs for change-password (by id)
@@ -389,28 +401,89 @@ async function runTests() {
     assert(protectedAdminDb.password === 'UpdatedAdminSecure#2026!', 'Admin password securely preserved against unauthorized changes');
 
     // --------------------------------------------------------------------------
-    // TEST 9: Other administrative roles retain their existing access
+    // TEST 9: DB-backed Principal & Vice Principal Authentication (No admin123 fallback)
     // --------------------------------------------------------------------------
-    console.log('\n[TEST 9] Other Administrative Roles Retain Existing Access');
+    console.log('\n[TEST 9] DB-backed Principal & Vice Principal Authentication');
+
+    // 9A: Successful DB-backed login
     const prinLogin = await makeRequest('POST', '/api/auth/login', {
       email: 'principal@nscet.org',
-      password: 'admin123'
+      password: 'PrincipalDbPass#2026'
     });
-    assert(prinLogin.status === 200, 'Principal login succeeds with HTTP 200');
+    assert(prinLogin.status === 200, 'Principal DB-backed login succeeds with HTTP 200');
     assert(prinLogin.data?.user?.id === 'PRIN', 'Principal user.id is PRIN');
     assert(prinLogin.data?.user?.role === 'principal', 'Principal role is principal');
+    assert(Boolean(prinLogin.data?.token), 'Principal login returns signed token');
 
     const vpLogin = await makeRequest('POST', '/api/auth/login', {
       email: 'vp_academic@nscet.org',
-      password: 'admin123'
+      password: 'VpDbPass#2026'
     });
-    assert(vpLogin.status === 200, 'Vice Principal login succeeds with HTTP 200');
+    assert(vpLogin.status === 200, 'Vice Principal DB-backed login succeeds with HTTP 200');
     assert(vpLogin.data?.user?.id === 'VP', 'Vice Principal user.id is VP');
     assert(vpLogin.data?.user?.role === 'vice_principal', 'Vice Principal role is vice_principal');
+    assert(Boolean(vpLogin.data?.token), 'Vice Principal login returns signed token');
 
-    const prinPwf = computePasswordFingerprint('admin123');
-    const isPrinValid = await isValidAdminFingerprintAsync('PRIN', prinPwf, db);
-    assert(isPrinValid === true, 'Principal session fingerprint validated successfully');
+    // 9B: Rejection of hardcoded admin123 fallback and incorrect passwords
+    const prinFallbackLogin = await makeRequest('POST', '/api/auth/login', {
+      email: 'principal@nscet.org',
+      password: 'admin123'
+    });
+    assert(prinFallbackLogin.status === 401, 'Principal login with hardcoded admin123 fallback rejected with HTTP 401');
+
+    const vpFallbackLogin = await makeRequest('POST', '/api/auth/login', {
+      email: 'vp_academic@nscet.org',
+      password: 'admin123'
+    });
+    assert(vpFallbackLogin.status === 401, 'Vice Principal login with hardcoded admin123 fallback rejected with HTTP 401');
+
+    const prinWrongPwd = await makeRequest('POST', '/api/auth/login', {
+      email: 'principal@nscet.org',
+      password: 'WrongPrincipalPassword!'
+    });
+    assert(prinWrongPwd.status === 401, 'Principal login with incorrect password rejected with HTTP 401');
+
+    const vpWrongPwd = await makeRequest('POST', '/api/auth/login', {
+      email: 'vp_academic@nscet.org',
+      password: 'WrongVpPassword!'
+    });
+    assert(vpWrongPwd.status === 401, 'Vice Principal login with incorrect password rejected with HTTP 401');
+
+    // 9C: Fingerprint validation derived from DB password (no admin123 fallback)
+    const prinDbPwf = computePasswordFingerprint('PrincipalDbPass#2026');
+    const vpDbPwf = computePasswordFingerprint('VpDbPass#2026');
+    const admin123Pwf = computePasswordFingerprint('admin123');
+
+    assert((await isValidAdminFingerprintAsync('PRIN', prinDbPwf, db)) === true, 'Principal session fingerprint validated against DB password');
+    assert((await isValidAdminFingerprintAsync('VP', vpDbPwf, db)) === true, 'Vice Principal session fingerprint validated against DB password');
+    assert((await isValidAdminFingerprintAsync('PRIN', admin123Pwf, db)) === false, 'Principal session rejects admin123 fingerprint when DB password differs');
+    assert((await isValidAdminFingerprintAsync('VP', admin123Pwf, db)) === false, 'Vice Principal session rejects admin123 fingerprint when DB password differs');
+    assert(isValidAdminFingerprint('PRIN', admin123Pwf, null) === false, 'isValidAdminFingerprint rejects admin123 fallback for PRIN when DB password is null');
+    assert(isValidAdminFingerprint('VP', admin123Pwf, null) === false, 'isValidAdminFingerprint rejects admin123 fallback for VP when DB password is null');
+
+    // 9D: Missing staff record rejected for both login and fingerprint validation
+    const removedExecs = mockStaffs.splice(
+      mockStaffs.findIndex(s => s.id === 'PRN001'),
+      2
+    );
+    try {
+      const missingPrinLogin = await makeRequest('POST', '/api/auth/login', {
+        email: 'principal@nscet.org',
+        password: 'admin123'
+      });
+      assert(missingPrinLogin.status === 401, 'Principal login with missing staff record rejected with HTTP 401');
+
+      const missingVpLogin = await makeRequest('POST', '/api/auth/login', {
+        email: 'vp_academic@nscet.org',
+        password: 'admin123'
+      });
+      assert(missingVpLogin.status === 401, 'Vice Principal login with missing staff record rejected with HTTP 401');
+
+      assert((await isValidAdminFingerprintAsync('PRIN', admin123Pwf, db)) === false, 'Principal fingerprint rejected when staff record is missing');
+      assert((await isValidAdminFingerprintAsync('VP', admin123Pwf, db)) === false, 'Vice Principal fingerprint rejected when staff record is missing');
+    } finally {
+      mockStaffs.splice(1, 0, ...removedExecs);
+    }
 
     // --------------------------------------------------------------------------
     // TEST 10: Elimination of Hardcoded Master Password & Production Security
