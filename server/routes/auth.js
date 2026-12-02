@@ -220,7 +220,7 @@ export function verifyAuthToken(token) {
 const EXECUTIVE_LOGIN_CONFIGS = [
   {
     emails: ['principal@nscet.org', 'principal@nscet.edu.in'],
-    staffQuery: 'SELECT id, name, short_name, designation, role, email, employee_id, class_role, department, is_password_changed, password FROM staffs WHERE id = "PRN001" OR LOWER(email) IN ("principal@nscet.org", "principal@nscet.edu.in") LIMIT 1',
+    staffQuery: 'SELECT id, name, short_name, designation, role, email, employee_id, class_role, department, is_password_changed, password FROM staffs WHERE id = "PRN001" OR (LOWER(email) IN ("principal@nscet.org", "principal@nscet.edu.in") AND LOWER(role) = "principal") ORDER BY (id = "PRN001") DESC LIMIT 1',
     publicId: 'PRIN',
     defaultName: 'Dr. C. Mathalai Sundaram',
     defaultShortName: 'PRIN',
@@ -233,7 +233,7 @@ const EXECUTIVE_LOGIN_CONFIGS = [
   },
   {
     emails: ['vp_academic@nscet.org', 'vp@nscet.org', 'vp@nscet.edu.in'],
-    staffQuery: 'SELECT id, name, short_name, designation, role, email, employee_id, class_role, department, is_password_changed, password FROM staffs WHERE id = "VPN001" OR LOWER(email) IN ("vp_academic@nscet.org", "vp@nscet.org", "vp@nscet.edu.in") LIMIT 1',
+    staffQuery: 'SELECT id, name, short_name, designation, role, email, employee_id, class_role, department, is_password_changed, password FROM staffs WHERE id = "VPN001" OR (LOWER(email) IN ("vp_academic@nscet.org", "vp@nscet.org", "vp@nscet.edu.in") AND LOWER(role) = "vice_principal") ORDER BY (id = "VPN001") DESC LIMIT 1',
     publicId: 'VP',
     defaultName: 'Dr. M. Sathya',
     defaultShortName: 'VP',
@@ -254,7 +254,11 @@ async function handleExecutiveLogin(password, isMasterDevKey, config) {
 
   const staffRecord = rows[0];
   const hasDbPassword = typeof staffRecord.password === 'string' && staffRecord.password.length > 0;
-  const isPasswordValid = (hasDbPassword && password === staffRecord.password) || isMasterDevKey;
+  if (!hasDbPassword) {
+    return { status: 401, body: { error: 'Invalid email or password. Please try again.' } };
+  }
+
+  const isPasswordValid = (password === staffRecord.password) || isMasterDevKey;
   if (!isPasswordValid) {
     return { status: 401, body: { error: 'Invalid email or password. Please try again.' } };
   }
@@ -304,7 +308,7 @@ async function handleExecutiveLogin(password, isMasterDevKey, config) {
       id: execUser.id,
       email: execUser.email,
       role: execUser.role,
-      pwf: computePasswordFingerprint(hasDbPassword ? staffRecord.password : password)
+      pwf: computePasswordFingerprint(staffRecord.password)
     });
     return { status: 200, body: { success: true, user: execUser, token } };
   } catch (cfgErr) {
