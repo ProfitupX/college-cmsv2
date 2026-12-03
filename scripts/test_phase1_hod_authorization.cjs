@@ -58,18 +58,36 @@ const mockStaffs = [
   // Regular faculty (CSE)
   { id: 'FAC_CSE_1', name: 'Prof. CSE Faculty', role: 'faculty', department: 'Computer Science and Engineering', email: 'fac_cse@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
   // Class Incharge (IT II Year)
-  { id: 'FAC_IT_IC', name: 'Prof. IT Incharge', role: 'faculty', department: 'Information Technology', class_role: 'Class Coordinator', email: 'ic_it@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' }
+  { id: 'FAC_IT_IC', name: 'Prof. IT Incharge', role: 'faculty', department: 'Information Technology', class_role: 'Class Coordinator', email: 'ic_it@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  // Suspended & Terminated staff
+  { id: 'HOD_EEE_SUSPENDED', name: 'Dr. EEE Suspended', role: 'hod', department: 'Electrical and Electronics Engineering', email: 'susp_eee@nscet.org', password: STAFF_PWD, is_active: 1, status: 'suspended' },
+  { id: 'FAC_TERMINATED', name: 'Prof. Terminated', role: 'faculty', department: 'Information Technology', email: 'term@nscet.org', password: STAFF_PWD, is_active: 1, status: 'terminated' },
+  // Future appointment HOD (effective_from in future)
+  { id: 'HOD_CIVIL_FUTURE', name: 'Dr. Civil Future', role: 'hod', department: 'Civil Engineering', email: 'fut_civil@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  // Ambiguous multiple active appointments (AIDS)
+  { id: 'HOD_AIDS_1', name: 'Dr. AIDS One', role: 'hod', department: 'Artificial Intelligence and Data Science', email: 'aids1@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  { id: 'HOD_AIDS_2', name: 'Dr. AIDS Two', role: 'hod', department: 'Artificial Intelligence and Data Science', email: 'aids2@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  // Legacy alias & same-email faculty
+  { id: 'FAC_IT_103', name: 'Mr. Naveen Karthick', role: 'faculty', department: 'Information Technology', email: 'naveen@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  { id: 'FAC_SAME_A', name: 'Same Email A', role: 'faculty', department: 'Computer Science and Engineering', email: 'shared_fac@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  { id: 'FAC_SAME_B', name: 'Same Email B', role: 'faculty', department: 'Information Technology', email: 'shared_fac@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  { id: 'FAC_UNRELATED', name: 'Unrelated Staff', role: 'faculty', department: 'Civil Engineering', email: 'unrelated@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' }
 ];
 
 const pastDate = '2024-01-01 00:00:00';
 const expiredDate = '2025-01-01 00:00:00';
+const futureDate = '2099-01-01 00:00:00';
 
 const mockAppointments = [
   { id: 1, staff_id: 'HOD_CSE_ACTIVE', department_code: 'CSE', department_name: 'Computer Science and Engineering', is_active: 1, effective_from: pastDate, effective_to: null },
   { id: 2, staff_id: 'HOD_CSE_FORMER', department_code: 'CSE', department_name: 'Computer Science and Engineering', is_active: 0, effective_from: pastDate, effective_to: expiredDate },
   { id: 3, staff_id: 'HOD_ECE_EXPIRED', department_code: 'ECE', department_name: 'Electronics and Communication Engineering', is_active: 1, effective_from: pastDate, effective_to: expiredDate },
   { id: 4, staff_id: 'HOD_MECH_INACTIVE', department_code: 'MECH', department_name: 'Mechanical Engineering', is_active: 1, effective_from: pastDate, effective_to: null },
-  { id: 5, staff_id: 'HOD_SH_ACTIVE', department_code: 'S&H', department_name: 'Science and Humanities', is_active: 1, effective_from: pastDate, effective_to: null }
+  { id: 5, staff_id: 'HOD_SH_ACTIVE', department_code: 'S&H', department_name: 'Science and Humanities', is_active: 1, effective_from: pastDate, effective_to: null },
+  { id: 6, staff_id: 'HOD_EEE_SUSPENDED', department_code: 'EEE', department_name: 'Electrical and Electronics Engineering', is_active: 1, effective_from: pastDate, effective_to: null },
+  { id: 7, staff_id: 'HOD_CIVIL_FUTURE', department_code: 'CIVIL', department_name: 'Civil Engineering', is_active: 1, effective_from: futureDate, effective_to: null },
+  { id: 8, staff_id: 'HOD_AIDS_1', department_code: 'AI&DS', department_name: 'Artificial Intelligence and Data Science', is_active: 1, effective_from: pastDate, effective_to: null },
+  { id: 9, staff_id: 'HOD_AIDS_2', department_code: 'AI&DS', department_name: 'Artificial Intelligence and Data Science', is_active: 1, effective_from: pastDate, effective_to: null }
 ];
 
 const mockClasses = [
@@ -89,9 +107,15 @@ const mockStudents = [
 
 const mockSubjects = [
   { id: 'SUB_CSE_1', code: 'CS3301', name: 'Data Structures', type: 'Theory', department: 'Computer Science and Engineering', class_id: 'CL_CSE_II', faculty_id: 'FAC_CSE_1' },
-  { id: 'SUB_IT_1', code: 'IT3301', name: 'Algorithms', type: 'Theory', department: 'Information Technology', class_id: 'CL_IT_II', faculty_id: 'FAC_IT_IC' },
+  { id: 'SUB_IT_1', code: 'IT3301', name: 'Algorithms', type: 'Theory', department: 'Information Technology', class_id: 'CL_IT_II', faculty_id: 'S_NAVEENKARTHICK' },
+  { id: 'SUB_IT_2', code: 'IT3302', name: 'Networks', type: 'Theory', department: 'Information Technology', class_id: 'CL_IT_II', faculty_id: 'FAC_SAME_B' },
   { id: 'SUB_SH_1', code: 'MA3151', name: 'Matrices', type: 'Theory', department: 'Science and Humanities', class_id: 'CL_SH_CSE_A', faculty_id: 'HOD_SH_ACTIVE' },
   { id: 'SUB_MEC_1', code: 'CP4151', name: 'PG Algo', type: 'Theory', department: 'Computer Science and Engineering', class_id: 'CL_ME_CSE_I', faculty_id: 'HOD_CSE_ACTIVE' }
+];
+
+const mockSessions = [
+  { id: 'SESS_SH_1', subject_id: 'SUB_SH_1', class_id: 'CL_SH_CSE_A', status: 'frozen', avg_score: 78 },
+  { id: 'SESS_MEC_1', subject_id: 'SUB_MEC_1', class_id: 'CL_ME_CSE_I', status: 'frozen', avg_score: 82 }
 ];
 
 let appointmentRegistryMode = 'NORMAL'; // 'NORMAL' | 'MISSING_TABLE' | 'DB_ERROR'
@@ -209,8 +233,16 @@ const mockDbHandler = async (sql, params = []) => {
   }
 
   // Subjects queries
+  if (/SELECT DISTINCT class_id FROM subjects WHERE faculty_id IN/i.test(norm)) {
+    return [mockSubjects.filter(s => params.includes(s.faculty_id)).map(s => ({ class_id: s.class_id }))];
+  }
+
   if (/SELECT DISTINCT class_id FROM subjects WHERE faculty_id = \?/i.test(norm)) {
     return [mockSubjects.filter(s => s.faculty_id === params[0]).map(s => ({ class_id: s.class_id }))];
+  }
+
+  if (/SELECT COUNT\(s\.id\) AS deptSubCount FROM subjects s WHERE s\.class_id IN/i.test(norm)) {
+    return [[{ deptSubCount: mockSubjects.filter(s => params.includes(s.class_id)).length }]];
   }
 
   if (/SELECT id FROM subjects WHERE class_id = \? AND faculty_id = \?/i.test(norm)) {
@@ -230,8 +262,19 @@ const mockDbHandler = async (sql, params = []) => {
     return [[]];
   }
 
+  if (/SELECT COUNT\(ms\.id\) AS totalSessions FROM marks_sessions ms/i.test(norm)) {
+    const filtered = params.length > 0 ? mockSessions.filter(ms => params.includes(ms.class_id)) : mockSessions;
+    return [[{ totalSessions: filtered.length }]];
+  }
+
   if (/FROM marks_sessions/i.test(norm)) {
     return [[{ totalSessions: 0, pendingCount: 0, globalAvg: 0, thisMonth: 0 }]];
+  }
+
+  if (/FROM staffs WHERE id = \? OR \(LOWER\(email\)/i.test(norm)) {
+    const uid = params[0];
+    const em = String(params[1] || '').toLowerCase();
+    return [mockStaffs.filter(s => s.id === uid || (em && s.email.toLowerCase() === em)).map(s => ({ id: s.id }))];
   }
 
   if (/FROM staffs WHERE id = \? OR email/i.test(norm)) {
@@ -423,6 +466,40 @@ async function runTests() {
     const dbErrStr = await request(server, 'GET', '/api/stats/student-strength', tCseActive);
     assert(dbErrStr.status === 500, 'DB error on appointment check fails closed (500) and never authorizes HOD');
     appointmentRegistryMode = 'NORMAL';
+
+    // 9. Review Remediation: Future, Ambiguous, Inactive/Suspended/Terminated, Aliases, SubjectId, S&H Subjects/Sessions
+    console.log('\n[9] Extended Security & Compatibility Regressions');
+    const tSuspended = makeToken('HOD_EEE_SUSPENDED', 'hod');
+    const tTerminated = makeToken('FAC_TERMINATED', 'faculty');
+    const tFutureHod = makeToken('HOD_CIVIL_FUTURE', 'hod');
+    const tAmbiguousHod = makeToken('HOD_AIDS_1', 'hod');
+    const tLegacyFac = makeToken('FAC_IT_103', 'faculty');
+    const tSameEmailA = makeToken('FAC_SAME_A', 'faculty');
+    const tUnrelatedFac = makeToken('FAC_UNRELATED', 'faculty');
+
+    assert((await request(server, 'GET', '/api/stats/student-strength', tFutureHod)).status === 403, 'Future effective_from HOD appointment fails closed (403)');
+    assert((await request(server, 'GET', '/api/stats/student-strength', tAmbiguousHod)).status === 403, 'Multiple active HOD appointments for same dept fails closed (403)');
+    assert((await request(server, 'GET', '/api/stats/assessment-status?classId=all', tCseActive)).status === 200, 'Active HOD with classId=all on /stats/assessment-status returns HTTP 200');
+
+    assert((await request(server, 'GET', '/api/classes', tMechInactive)).status === 403, 'Inactive staff rejected (403) on /api/classes');
+    assert((await request(server, 'GET', '/api/stats', tSuspended)).status === 403, 'Suspended staff rejected (403) on /api/stats');
+    assert((await request(server, 'GET', '/api/stats', tTerminated)).status === 403, 'Terminated staff rejected (403) on /api/stats');
+
+    const legacyFacClasses = await request(server, 'GET', '/api/classes', tLegacyFac);
+    assert(legacyFacClasses.status === 200 && (legacyFacClasses.data || []).some(c => c.id === 'CL_IT_II'), 'Faculty FAC_IT_103 resolves legacy alias S_NAVEENKARTHICK on /api/classes');
+
+    const sameEmailClasses = await request(server, 'GET', '/api/classes', tSameEmailA);
+    assert(sameEmailClasses.status === 200 && (sameEmailClasses.data || []).some(c => c.id === 'CL_IT_II'), 'Faculty FAC_SAME_A resolves same-email FAC_SAME_B class on /api/classes');
+
+    const unrelatedClasses = await request(server, 'GET', '/api/classes', tUnrelatedFac);
+    assert(unrelatedClasses.status === 200 && (unrelatedClasses.data || []).length === 0, 'Unrelated faculty sees 0 classes on /api/classes');
+
+    assert((await request(server, 'GET', '/api/students?classId=CL_SH_CSE_A&subjectId=SUB_SH_1', tCseActive)).status === 403, 'Core HOD cannot access First-Year S&H students via subjectId (403)');
+    assert((await request(server, 'GET', '/api/students?classId=CL_ME_CSE_I&subjectId=SUB_MEC_1', tShActive)).status === 403, 'S&H HOD cannot access PG Year I students via subjectId (403)');
+    assert((await request(server, 'GET', '/api/students?classId=CL_ME_CSE_I&subjectId=SUB_MEC_1', tCseActive)).status === 200, 'Core CSE HOD accesses own PG class with valid subjectId (200)');
+
+    const shStats = await request(server, 'GET', '/api/stats', tShActive);
+    assert(shStats.status === 200 && shStats.data?.totalSubjects === 1 && shStats.data?.totalSessions === 1, 'S&H HOD /api/stats excludes PG Year I from totalSubjects (1) and totalSessions (1)');
 
     console.log('\n================================================================');
     console.log(`ALL TESTS COMPLETED: ${passCount} passed, ${failCount} failed.`);

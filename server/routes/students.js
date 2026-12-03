@@ -192,8 +192,12 @@ router.get('/', async (req, res) => {
 
     // 4. Department HOD Authorization (Appointment-based; terminated HODs fall through to faculty scope)
     if (isAppointedHod) {
-      let isAuthorized = false;
-      const isCoordinator = isFacultyClassCoordinator(targetClass, staffRecord);
+      // Target class MUST independently fall within the HOD's authorized department & UG/PG scope
+      if (!isClassInHodScope(targetClass, hodDept)) {
+        return res.status(403).json({
+          error: "Access denied: You do not have permission to view students from another department's academic programme."
+        });
+      }
 
       if (subjectId) {
         const cleanSubjectId = typeof subjectId === 'string' ? subjectId.trim() : String(subjectId).trim();
@@ -219,64 +223,6 @@ router.get('/', async (req, res) => {
         if (!sub.class_id || String(sub.class_id) !== String(cleanClassId)) {
           return res.status(403).json({
             error: 'Access denied: Subject does not belong to the requested class or has no valid class mapping.'
-          });
-        }
-
-        // 4a. Assigned faculty authorization (HOD assigned to teach this subject in this class)
-        if (sub.faculty_id && String(sub.faculty_id) === String(authUser.id)) {
-          isAuthorized = true;
-        }
-
-        // 4b. Class coordinator authority
-        if (!isAuthorized && isCoordinator) {
-          isAuthorized = true;
-        }
-
-        // 4c. Subject HOD or Class HOD authority
-        if (!isAuthorized) {
-          // Subject HOD authorization (using established marks.js department resolution)
-          if (hodCanonical) {
-            const authDept = getAuthoritativeSubjectDepartment(sub, targetClass);
-            if (authDept && authDept === hodCanonical) {
-              isAuthorized = true;
-            }
-          }
-
-          // Class HOD authorization (strictly scoped by department + UG/PG level)
-          if (!isAuthorized && isClassInHodScope(targetClass, hodDept)) {
-            isAuthorized = true;
-          }
-
-          if (!isAuthorized) {
-            return res.status(403).json({
-              error: "Access denied: You do not have permission to view students from another department's academic programme."
-            });
-          }
-        }
-      } else {
-        // Fallback when subjectId is not provided:
-        // Check class-level HOD authority, coordinator assignment, or assigned teaching subjects
-        if (isClassInHodScope(targetClass, hodDept)) {
-          isAuthorized = true;
-        }
-
-        if (!isAuthorized && isCoordinator) {
-          isAuthorized = true;
-        }
-
-        if (!isAuthorized) {
-          const [assignedSubs] = await db.execute(
-            'SELECT id FROM subjects WHERE class_id = ? AND faculty_id = ? LIMIT 1',
-            [cleanClassId, authUser.id]
-          );
-          if (assignedSubs.length > 0) {
-            isAuthorized = true;
-          }
-        }
-
-        if (!isAuthorized) {
-          return res.status(403).json({
-            error: "Access denied: You do not have permission to view students from another department's academic programme."
           });
         }
       }

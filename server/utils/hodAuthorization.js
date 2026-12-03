@@ -222,3 +222,57 @@ export function isClassInHodScope(cls, hodDept) {
 
   return owningDept === hodCanonical;
 }
+
+const LEGACY_STAFF_ID_GROUPS = [
+  { ids: ['S_CHITRA', 'FAC002'], emailSubstr: 'chithra' },
+  { ids: ['S_NAVEENKARTHICK', 'FAC_IT_103'], emailSubstr: 'naveenkarthick' },
+  { ids: ['S_MAREESWARI', 'FAC006'], emailSubstr: 'mareeswari' },
+  { ids: ['S_KARUNYA', 'FAC010', 'FAC026'], emailSubstr: 'karunya' },
+  { ids: ['S_RICHARD', 'FAC017'], emailSubstr: 'richard' },
+  { ids: ['S_KESAVA', 'FAC005'], emailSubstr: 'kesavamoorthy' },
+  { ids: ['S_UDHAYA', 'FAC004'], emailSubstr: 'udhayakumar' },
+  { ids: ['S_BHAVANI', 'FAC_IT_101'], emailSubstr: 'bhavani' },
+  { ids: ['S_VENNIMALAI', 'FAC052'], emailSubstr: 'vennimalai' },
+  { ids: ['S_RATHIMALA', 'FAC016'], emailSubstr: 'rathimala' },
+  { ids: ['S_JENIFER', 'FAC021'], emailSubstr: 'jenifer' },
+  { ids: ['S_NAGARAJAN', 'FAC053'], emailSubstr: 'nagarajan' },
+  { ids: ['S_HARIKISHORE', 'FAC054'], emailSubstr: 'harikishore' },
+  { ids: ['S_NAGARAJA', 'FAC055'], emailSubstr: 'nagaraja' },
+  { ids: ['S_SURULIMANI', 'FAC_MECH_101'], emailSubstr: 'surulimani' },
+  { ids: ['S_CHAKRAVARTHY', 'FAC_MECH_102'], emailSubstr: 'chakravarthy' },
+  { ids: ['S_ARUN', 'FAC_MECH_103'], emailSubstr: 'arunkumar' },
+  { ids: ['S_SIVAGANESAN', 'FAC_MECH_104'], emailSubstr: 'sivaganesan' },
+  { ids: ['S_RAJAKARTHICK', 'FAC_EEE_103'], emailSubstr: 'rajakarthick' },
+  { ids: ['S_MALAR', 'FAC038'], emailSubstr: 'malarvizhi' }
+];
+
+/**
+ * Resolves all authorized staff IDs (current ID, same-email staff records, and known legacy seed aliases)
+ * for a verified staff member without granting access to unrelated staff records.
+ */
+export async function resolveFacultyStaffIds(db, staffRecord) {
+  if (!staffRecord || !staffRecord.id) return [];
+  const primaryId = String(staffRecord.id).trim();
+  const idSet = new Set([primaryId]);
+  const cleanEmail = String(staffRecord.email || '').trim().toLowerCase();
+
+  if (cleanEmail) {
+    const [aliasRows] = await db.execute(
+      `SELECT id FROM staffs WHERE id = ? OR (LOWER(email) = LOWER(?) AND email IS NOT NULL AND TRIM(email) <> '')`,
+      [primaryId, cleanEmail]
+    );
+    for (const row of (aliasRows || [])) {
+      if (row && row.id) idSet.add(String(row.id).trim());
+    }
+  }
+
+  for (const group of LEGACY_STAFF_ID_GROUPS) {
+    if (group.ids.includes(primaryId) || (cleanEmail && cleanEmail.includes(group.emailSubstr))) {
+      for (const aliasId of group.ids) {
+        idSet.add(aliasId);
+      }
+    }
+  }
+
+  return Array.from(idSet);
+}

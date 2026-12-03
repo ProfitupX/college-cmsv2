@@ -256,6 +256,7 @@ router.get('/', async (req, res) => {
     let totalSubjects = 0;
     let myTeachingSubjects = 0;
     let assignedClasses = [];
+    let shScopedClassIds = null;
 
     if (role === 'hod' || ctx.isPrivileged) {
       const dLowerDept = String(department || '').toLowerCase().trim();
@@ -268,22 +269,32 @@ router.get('/', async (req, res) => {
       );
 
       if (role === 'hod' && isFirstYearHod) {
-        // First Year HOD: Only 1st Year department classes and students
-        const [[{ deptStudents }]] = await db.query(
-          `SELECT COUNT(st.id) AS deptStudents 
-           FROM students st 
-           JOIN classes c ON c.id = st.class_id 
-           WHERE c.department = 'Science and Humanities' OR c.department = 'First Year' OR c.year_label = 'I'`
-        );
-        totalStudents = deptStudents;
+        const [allShCandidates] = await db.query('SELECT id, name, department, year_label FROM classes');
+        shScopedClassIds = (allShCandidates || [])
+          .filter(cls => isClassInHodScope(cls, department))
+          .map(cls => cls.id);
 
-        const [[{ deptSubCount }]] = await db.query(
-          `SELECT COUNT(s.id) AS deptSubCount 
-           FROM subjects s 
-           JOIN classes c ON c.id = s.class_id 
-           WHERE c.department = 'Science and Humanities' OR c.department = 'First Year' OR c.year_label = 'I'`
-        );
-        totalSubjects = deptSubCount;
+        if (shScopedClassIds.length > 0) {
+          const shPlaceholders = shScopedClassIds.map(() => '?').join(',');
+          const [[{ deptStudents }]] = await db.query(
+            `SELECT COUNT(st.id) AS deptStudents
+             FROM students st
+             WHERE st.class_id IN (${shPlaceholders})`,
+            shScopedClassIds
+          );
+          totalStudents = deptStudents;
+
+          const [[{ deptSubCount }]] = await db.query(
+            `SELECT COUNT(s.id) AS deptSubCount
+             FROM subjects s
+             WHERE s.class_id IN (${shPlaceholders})`,
+            shScopedClassIds
+          );
+          totalSubjects = deptSubCount;
+        } else {
+          totalStudents = 0;
+          totalSubjects = 0;
+        }
       } else if (role === 'hod' && department) {
         // Core Department HODs (IT, CSE, ECE, MECH, CIVIL, etc.):
         // Only their department AND only Years II, III, IV
@@ -393,8 +404,13 @@ router.get('/', async (req, res) => {
         department.toLowerCase().includes('humanities')
       );
       if (isFirstYear) {
-        msWhere = "(c.department = 'Science and Humanities' OR c.department = 'First Year' OR c.year_label = 'I')";
-        msParams = [];
+        if (Array.isArray(shScopedClassIds) && shScopedClassIds.length > 0) {
+          msWhere = `c.id IN (${shScopedClassIds.map(() => '?').join(',')})`;
+          msParams = shScopedClassIds;
+        } else {
+          msWhere = '1 = 0';
+          msParams = [];
+        }
       } else {
         msWhere = "(c.department LIKE ? OR c.name LIKE ?) AND c.year_label IN ('II', 'III', 'IV')";
         msParams = [`%${department}%`, `%${department}%`];

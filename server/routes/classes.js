@@ -4,7 +4,8 @@ import { getAuthenticatedUser, resolveActingStaff, isStaffClassIncharge } from '
 import {
   resolveAuthoritativeHodAuthorization,
   isClassInHodScope,
-  isStaffRecordActive
+  isStaffRecordActive,
+  resolveFacultyStaffIds
 } from '../utils/hodAuthorization.js';
 
 const router = express.Router();
@@ -47,10 +48,14 @@ router.get('/', async (req, res) => {
       return res.json(scoped);
     }
 
-    const [taughtRows] = await db.execute(
-      'SELECT DISTINCT class_id FROM subjects WHERE faculty_id = ?',
-      [actingStaff.id]
-    );
+    const facultyIds = await resolveFacultyStaffIds(db, fullStaff);
+    const facPlaceholders = facultyIds.map(() => '?').join(',');
+    const [taughtRows] = facultyIds.length > 0
+      ? await db.execute(
+          `SELECT DISTINCT class_id FROM subjects WHERE faculty_id IN (${facPlaceholders})`,
+          facultyIds
+        )
+      : [[]];
     const taughtClassIds = new Set((taughtRows || []).map(r => String(r.class_id)));
     const scoped = (rows || []).filter(cls =>
       taughtClassIds.has(String(cls.id)) || isStaffClassIncharge(cls, fullStaff)
