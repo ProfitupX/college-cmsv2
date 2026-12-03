@@ -98,74 +98,58 @@ async function resolveStatsActingContext(req) {
 }
 
 async function computeYearPerformance({ role, department, staffId }) {
-  const dLower = String(department || '').toLowerCase().trim();
-  const isSH = department && !dLower.includes('computer') && !dLower.includes('data') && !dLower.includes('cse') && (
-    department === 'Science and Humanities' ||
-    department === 'First Year' ||
-    dLower.includes('humanities') ||
-    dLower.includes('s&h') ||
-    dLower.includes('science')
-  );
+  let buckets = [];
 
-  let targetYears = ['I', 'II', 'III', 'IV'];
-  if (role === 'hod' && isSH) {
-    targetYears = ['I'];
-  } else if (role === 'hod' && department) {
-    targetYears = ['II', 'III', 'IV'];
+  if (role === 'hod' && department) {
+    const [allClasses] = await db.query('SELECT id, name, department, year_label FROM classes');
+    const hodAuthorizedClasses = (allClasses || []).filter(cls => isClassInHodScope(cls, department));
+    const hodCanonical = canonicalizeDepartment(department);
+
+    if (hodCanonical === 'Science and Humanities') {
+      buckets.push({
+        name: 'I',
+        classes: hodAuthorizedClasses.filter(c => !isPGClassEntity(c) && ['I', '1'].includes(String(c.year_label || '').trim().toUpperCase()))
+      });
+    } else {
+      for (const year of ['II', 'III', 'IV']) {
+        buckets.push({
+          name: year,
+          classes: hodAuthorizedClasses.filter(c => !isPGClassEntity(c) && String(c.year_label || '').trim().toUpperCase() === year)
+        });
+      }
+      for (const pgCls of hodAuthorizedClasses.filter(c => isPGClassEntity(c))) {
+        buckets.push({
+          name: pgCls.name || `PG Year ${pgCls.year_label || 'I'}`,
+          classes: [pgCls]
+        });
+      }
+    }
+  } else {
+    const targetYears = ['I', 'II', 'III', 'IV'];
+    for (const year of targetYears) {
+      let classes = [];
+      if (staffId && role !== 'admin' && role !== 'principal' && role !== 'vice_principal') {
+        [classes] = await db.query(
+          `SELECT DISTINCT c.id FROM classes c
+           JOIN subjects s ON s.class_id = c.id
+           WHERE c.year_label = ? AND (s.faculty_id = ? OR c.class_coordinator LIKE ?)`,
+          [year, staffId, `%${staffId}%`]
+        );
+      } else {
+        [classes] = await db.query(
+          `SELECT id FROM classes WHERE year_label = ?`,
+          [year]
+        );
+      }
+      buckets.push({ name: year, classes: classes || [] });
+    }
   }
 
   const results = [];
 
-  for (const year of targetYears) {
-    let classes = [];
-    if (role === 'hod' && isSH) {
-      [classes] = await db.query(
-        "SELECT id FROM classes WHERE (department = 'Science and Humanities' OR department = 'First Year' OR year_label = 'I') AND year_label = ?",
-        [year]
-      );
-    } else if (role === 'hod' && department) {
-      let branchKeyword = `%${department}%`;
-      let deptAliases = [department];
-      if (department.toLowerCase().includes('information') || department.toLowerCase() === 'it') {
-        branchKeyword = '%IT%';
-        deptAliases = ['Information Technology', 'IT'];
-      } else if (department.toLowerCase().includes('computer') || department.toLowerCase() === 'cse') {
-        branchKeyword = '%CSE%';
-        deptAliases = ['Computer Science and Engineering', 'CSE'];
-      } else if (department.toLowerCase().includes('artificial') || department.toLowerCase().includes('data science') || department.toLowerCase() === 'aids') {
-        branchKeyword = '%AI%';
-        deptAliases = ['Artificial Intelligence and Data Science', 'AI&DS', 'AI & DS', 'AIDS'];
-      } else if (department.toLowerCase().includes('electronic') || department.toLowerCase() === 'ece') {
-        branchKeyword = '%ECE%';
-        deptAliases = ['Electronics and Communication Engineering', 'ECE'];
-      } else if (department.toLowerCase().includes('electrical') || department.toLowerCase() === 'eee') {
-        branchKeyword = '%EEE%';
-        deptAliases = ['Electrical and Electronics Engineering', 'EEE'];
-      } else if (department.toLowerCase().includes('mech')) {
-        branchKeyword = '%Mech%';
-        deptAliases = ['Mechanical Engineering', 'Mech', 'Mechanical'];
-      } else if (department.toLowerCase().includes('civil')) {
-        branchKeyword = '%Civil%';
-        deptAliases = ['Civil Engineering', 'Civil'];
-      }
-      const aliasPlaceholders = deptAliases.map(() => '?').join(',');
-      [classes] = await db.query(
-        `SELECT id FROM classes WHERE year_label = ? AND (department IN (${aliasPlaceholders}) OR name LIKE ?)`,
-        [year, ...deptAliases, branchKeyword]
-      );
-    } else if (staffId && role !== 'admin' && role !== 'principal' && role !== 'vice_principal') {
-      [classes] = await db.query(
-        `SELECT DISTINCT c.id FROM classes c 
-         JOIN subjects s ON s.class_id = c.id 
-         WHERE c.year_label = ? AND (s.faculty_id = ? OR c.class_coordinator LIKE ?)`,
-        [year, staffId, `%${staffId}%`]
-      );
-    } else {
-      [classes] = await db.query(
-        `SELECT id FROM classes WHERE year_label = ?`,
-        [year]
-      );
-    }
+  for (const bucket of buckets) {
+    const year = bucket.name;
+    const classes = bucket.classes;
 
     if (!classes || classes.length === 0) {
       results.push({ name: year, value: 0 });

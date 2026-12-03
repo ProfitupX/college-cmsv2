@@ -103,7 +103,8 @@ const mockClasses = [
   { id: 'CL_ME_CSE_I', name: 'ME- I CSE', department: 'Computer Science and Engineering', year_label: 'I', semester: 1, section: 'A', academic_year: '2025-26', batch: '2025-27', class_coordinator: '', asst_coordinator: '' },
   { id: 'CL_IT_II', name: 'IT - II Year - III Sem', department: 'Information Technology', year_label: 'II', semester: 3, section: 'A', academic_year: '2025-26', batch: '2024-28', class_coordinator: 'FAC_IT_IC', asst_coordinator: '' },
   { id: 'CL_SH_CSE_A', name: 'I Year CSE A', department: 'Science and Humanities', year_label: 'I', semester: 1, section: 'A', academic_year: '2025-26', batch: '2025-29', class_coordinator: '', asst_coordinator: '' },
-  { id: 'CL_MECH_INACT_CC', name: 'MECH - II Year - III Sem', department: 'Mechanical Engineering', year_label: 'II', semester: 3, section: 'A', academic_year: '2025-26', batch: '2024-28', class_coordinator: 'HOD_MECH_INACTIVE', asst_coordinator: '' }
+  { id: 'CL_MECH_INACT_CC', name: 'MECH - II Year - III Sem', department: 'Mechanical Engineering', year_label: 'II', semester: 3, section: 'A', academic_year: '2025-26', batch: '2024-28', class_coordinator: 'HOD_MECH_INACTIVE', asst_coordinator: '' },
+  { id: 'CL_ME_SE_I', name: 'ME_SE_1', department: 'Civil Engineering', year_label: 'I', semester: 1, section: 'A', academic_year: '2025-26', batch: '2025-27', class_coordinator: '', asst_coordinator: '' }
 ];
 
 const mockStudents = [
@@ -552,6 +553,21 @@ async function runTests() {
     assert(cseStats.status === 200 && cseStats.data?.totalSubjects === 4, 'Core CSE HOD /api/stats totalSubjects includes UG II-IV + own PG (4)');
     const cseHodMarks = await request(server, 'GET', '/api/stats/hod-marks?department=Computer%20Science%20and%20Engineering', tCseActive);
     assert(cseHodMarks.status === 200 && (cseHodMarks.data?.years || []).some(y => y.year === 'ME- I CSE'), 'Core CSE HOD /api/stats/hod-marks includes owning PG programme ME- I CSE');
+
+    // 11. computeYearPerformance() HOD Scope Regressions
+    console.log('\n[11] computeYearPerformance() HOD Scope Regressions');
+    const cseYpNames = (cseStats.data?.yearPerformance || []).map(y => y.name);
+    assert(cseYpNames.includes('II') && cseYpNames.includes('III') && cseYpNames.includes('IV'), 'Core CSE HOD yearPerformance includes UG Years II, III, IV');
+    assert(cseYpNames.includes('ME- I CSE'), 'Core CSE HOD yearPerformance includes owning PG programme ME- I CSE');
+    assert(!cseYpNames.includes('ME_SE_1') && !cseYpNames.includes('I'), 'Core CSE HOD yearPerformance excludes Civil PG (ME_SE_1) and UG Year I');
+
+    const shYpNames = (shStats.data?.yearPerformance || []).map(y => y.name);
+    assert(shYpNames.length === 1 && shYpNames[0] === 'I', 'S&H HOD yearPerformance includes ONLY First-Year UG (I)');
+    assert(!shYpNames.includes('ME- I CSE') && !shYpNames.includes('ME_SE_1'), 'S&H HOD yearPerformance excludes all PG Year I programmes');
+
+    const prinStats = await request(server, 'GET', '/api/stats', tPrin);
+    const prinYpNames = (prinStats.data?.yearPerformance || []).map(y => y.name);
+    assert(prinStats.status === 200 && prinYpNames.join(',') === 'I,II,III,IV', 'Principal yearPerformance preserves I,II,III,IV');
 
     console.log('\n================================================================');
     console.log(`ALL TESTS COMPLETED: ${passCount} passed, ${failCount} failed.`);
