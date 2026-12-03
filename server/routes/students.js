@@ -16,6 +16,10 @@ import {
   resolveHodNominalStrengthAuthorization,
   normalizeClassId
 } from '../utils/studentStrength.js';
+import {
+  resolveAuthoritativeHodAuthorization,
+  isClassInHodScope
+} from '../utils/hodAuthorization.js';
 
 export { isClassAuthorizedForHod };
 
@@ -177,14 +181,14 @@ router.get('/', async (req, res) => {
 
     // Resolve staff record and authoritative active HOD appointment
     const [staffRows] = await db.execute(
-      'SELECT id, name, short_name, class_role, department FROM staffs WHERE id = ? LIMIT 1',
+      'SELECT * FROM staffs WHERE id = ? LIMIT 1',
       [authUser.id]
     );
     const staffRecord = staffRows[0] || null;
-    const hodDept = staffRecord?.department || '';
-    const hodCanonical = canonicalizeDepartment(hodDept);
-    const activeDeptHod = hodCanonical ? await getActiveDepartmentHod(db, hodCanonical) : null;
-    const isAppointedHod = Boolean(staffRecord && activeDeptHod && String(staffRecord.id) === String(activeDeptHod.id));
+    const hodAuth = await resolveAuthoritativeHodAuthorization(db, staffRecord);
+    const hodDept = hodAuth.hodDept || staffRecord?.department || '';
+    const hodCanonical = hodAuth.hodCanonical;
+    const isAppointedHod = hodAuth.authorized;
 
     // 4. Department HOD Authorization (Appointment-based; terminated HODs fall through to faculty scope)
     if (isAppointedHod) {
@@ -238,8 +242,8 @@ router.get('/', async (req, res) => {
             }
           }
 
-          // Class HOD authorization (using standardized PG programme owning department mapping)
-          if (!isAuthorized && isClassAuthorizedForHod(targetClass, hodDept)) {
+          // Class HOD authorization (strictly scoped by department + UG/PG level)
+          if (!isAuthorized && isClassInHodScope(targetClass, hodDept)) {
             isAuthorized = true;
           }
 
@@ -252,7 +256,7 @@ router.get('/', async (req, res) => {
       } else {
         // Fallback when subjectId is not provided:
         // Check class-level HOD authority, coordinator assignment, or assigned teaching subjects
-        if (isClassAuthorizedForHod(targetClass, hodDept)) {
+        if (isClassInHodScope(targetClass, hodDept)) {
           isAuthorized = true;
         }
 
@@ -511,7 +515,7 @@ router.get('/nominal-roll', async (req, res) => {
 
     const authorizedClasses = (allClasses || []).filter(cls => {
       if (isPrivileged) return true;
-      return isClassAuthorizedForHod(cls, hodDept);
+      return isClassInHodScope(cls, hodDept);
     });
 
     if (!isPrivileged && reqClassId && reqClassId !== 'all') {

@@ -1,11 +1,27 @@
 import express from 'express';
 import db from '../db.js';
+import { getAuthenticatedUser, resolveActingStaff, isStaffClassIncharge } from './marks.js';
+import {
+  resolveAuthoritativeHodAuthorization,
+  isClassInHodScope,
+  isStaffRecordActive
+} from '../utils/hodAuthorization.js';
 
 const router = express.Router();
 
 // GET /api/classes
 router.get('/', async (req, res) => {
   try {
+    const authUser = getAuthenticatedUser(req);
+    if (!authUser || !authUser.id) {
+      return res.status(401).json({ error: 'Authentication required to access classes.' });
+    }
+
+    const actingStaff = await resolveActingStaff(db, authUser.id, authUser.pwf);
+    if (!actingStaff) {
+      return res.status(403).json({ error: 'Unauthorized: User not found in staff registry.' });
+    }
+
     const [rows] = await db.execute(`
       SELECT c.*, COUNT(s.id) AS student_count
       FROM classes c
@@ -13,8 +29,37 @@ router.get('/', async (req, res) => {
       GROUP BY c.id
       ORDER BY FIELD(c.year_label, 'IV', 'III', 'II', 'I'), c.name ASC
     `);
-    res.json(rows);
+
+    const staffRole = String(actingStaff.role || '').toLowerCase();
+    if (['admin', 'principal', 'vice_principal'].includes(staffRole)) {
+      return res.json(rows);
+    }
+
+    const [staffRows] = await db.execute('SELECT * FROM staffs WHERE id = ? LIMIT 1', [actingStaff.id]);
+    const fullStaff = staffRows[0] || actingStaff;
+    if (!isStaffRecordActive(fullStaff)) {
+      return res.status(403).json({ error: 'Unauthorized: Staff account is inactive.' });
+    }
+
+    const hodAuth = await resolveAuthoritativeHodAuthorization(db, fullStaff);
+    if (hodAuth.authorized) {
+      const scoped = (rows || []).filter(cls => isClassInHodScope(cls, hodAuth.hodDept));
+      return res.json(scoped);
+    }
+
+    const [taughtRows] = await db.execute(
+      'SELECT DISTINCT class_id FROM subjects WHERE faculty_id = ?',
+      [actingStaff.id]
+    );
+    const taughtClassIds = new Set((taughtRows || []).map(r => String(r.class_id)));
+    const scoped = (rows || []).filter(cls =>
+      taughtClassIds.has(String(cls.id)) || isStaffClassIncharge(cls, fullStaff)
+    );
+    res.json(scoped);
   } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return res.status(err.status).json({ error: err.message });
+    }
     console.error('GET /classes error:', err);
     res.status(500).json({ error: 'Failed to fetch classes.' });
   }

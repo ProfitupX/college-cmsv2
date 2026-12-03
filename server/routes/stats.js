@@ -15,6 +15,11 @@ import {
   computeStudentStrength,
   resolveHodNominalStrengthAuthorization
 } from '../utils/studentStrength.js';
+import {
+  resolveAuthoritativeHodAuthorization,
+  isClassInHodScope,
+  isStaffRecordActive
+} from '../utils/hodAuthorization.js';
 
 const router = express.Router();
 
@@ -51,33 +56,39 @@ async function resolveStatsActingContext(req) {
     };
   }
 
-  const staffDeptCanonical = canonicalizeDepartment(staff.department);
-  const activeDeptHod = staffDeptCanonical ? await getActiveDepartmentHod(db, staffDeptCanonical) : null;
-  const isAppointedHod = Boolean(activeDeptHod && String(staff.id) === String(activeDeptHod.id));
+  const [fullStaffRows] = await db.execute(
+    'SELECT * FROM staffs WHERE id = ? LIMIT 1',
+    [staff.id]
+  );
+  const fullStaff = fullStaffRows[0] || staff;
+  if (!isStaffRecordActive(fullStaff)) {
+    const err = new Error('Unauthorized: Staff account is inactive.');
+    err.status = 403;
+    throw err;
+  }
+
+  const hodAuth = await resolveAuthoritativeHodAuthorization(db, fullStaff);
+  const isAppointedHod = hodAuth.authorized;
 
   let isClassCoordinator = false;
   let coordinatedClassIds = [];
   if (!isAppointedHod) {
-    const [staffMetaRows] = await db.execute(
-      'SELECT class_role FROM staffs WHERE id = ? LIMIT 1',
-      [staff.id]
-    );
     const [assignedClasses] = await db.execute(
       "SELECT id, class_coordinator, asst_coordinator FROM classes WHERE (class_coordinator IS NOT NULL AND TRIM(class_coordinator) <> '') OR (asst_coordinator IS NOT NULL AND TRIM(asst_coordinator) <> '')"
     );
     coordinatedClassIds = assignedClasses
-      .filter(c => isStaffClassIncharge(c, staff))
+      .filter(c => isStaffClassIncharge(c, fullStaff))
       .map(c => c.id);
     isClassCoordinator =
       staffRole === 'class_coordinator' ||
-      isApprovedCoordinatorClassRole(staffMetaRows[0]?.class_role) ||
+      isApprovedCoordinatorClassRole(fullStaff.class_role) ||
       coordinatedClassIds.length > 0;
   }
 
   return {
     effectiveRole: isAppointedHod ? 'hod' : (isClassCoordinator ? 'class_coordinator' : 'faculty'),
-    effectiveDept: staff.department || '',
-    effectiveStaffId: staff.id,
+    effectiveDept: isAppointedHod ? hodAuth.hodDept : (fullStaff.department || ''),
+    effectiveStaffId: fullStaff.id,
     isPrivileged: false,
     isAppointedHod,
     isClassCoordinator,
@@ -232,6 +243,14 @@ router.get('/', async (req, res) => {
     const role = ctx.effectiveRole;
     const department = ctx.effectiveDept;
     const staffId = ctx.effectiveStaffId;
+
+    if (!ctx.isPrivileged && role === 'hod' && req.query.department && String(req.query.department).trim().toLowerCase() !== 'all') {
+      const reqDeptCan = canonicalizeDepartment(req.query.department);
+      const effDeptCan = canonicalizeDepartment(department);
+      if (!reqDeptCan || !effDeptCan || reqDeptCan !== effDeptCan) {
+        return res.status(403).json({ error: 'Forbidden: You may only view statistics for your own department.' });
+      }
+    }
 
     let totalStudents = 0;
     let totalSubjects = 0;
@@ -1683,23 +1702,35 @@ router.get('/assessment-status', async (req, res) => {
         whereClauses.push('1 = 0');
       }
     } else if (effectiveRole === 'hod') {
-      // HOD scope: strictly derived from verified staff department (never client queryDept)
-      const targetDept = ctx.effectiveDept || '';
-      const dLower = targetDept.toLowerCase();
-      const isSH = !dLower.includes('computer') && !dLower.includes('data') && !dLower.includes('cse') && (
-        dLower.includes('science') || dLower.includes('humanities') || dLower.includes('first year') || dLower.includes('s&h')
-      );
-
-      if (isSH) {
-        whereClauses.push(`(c.department = 'Science and Humanities' OR c.department = 'First Year' OR c.year_label = 'I')`);
-      } else {
-        whereClauses.push(`(c.department LIKE ? OR s.department LIKE ?) AND (c.year_label != 'I' OR c.year_label IS NULL)`);
-        params.push(`%${targetDept}%`, `%${targetDept}%`);
+      const hodDeptCanonical = canonicalizeDepartment(ctx.effectiveDept);
+      if (queryDept && String(queryDept).trim().toLowerCase() !== 'all') {
+        const reqDeptCanonical = canonicalizeDepartment(queryDept);
+        if (!reqDeptCanonical || !hodDeptCanonical || reqDeptCanonical !== hodDeptCanonical) {
+          return res.status(403).json({
+            error: 'Forbidden: You may only view assessment status for your own department.'
+          });
+        }
       }
 
-      if (queryClassId) {
-        whereClauses.push('c.id = ?');
-        params.push(queryClassId);
+      const [allClasses] = await db.execute('SELECT id, name, department, year_label FROM classes');
+      const allowedHodClassIds = (allClasses || [])
+        .filter(cls => isClassInHodScope(cls, ctx.effectiveDept))
+        .map(cls => cls.id);
+
+      if (queryClassId && queryClassId !== 'all') {
+        if (allowedHodClassIds.includes(queryClassId)) {
+          whereClauses.push('c.id = ?');
+          params.push(queryClassId);
+        } else {
+          return res.status(403).json({
+            error: 'Forbidden: Requested class does not belong to your authorized department.'
+          });
+        }
+      } else if (allowedHodClassIds.length > 0) {
+        whereClauses.push('c.id IN (' + allowedHodClassIds.map(() => '?').join(',') + ')');
+        params.push(...allowedHodClassIds);
+      } else {
+        whereClauses.push('1 = 0');
       }
     } else if (effectiveRole === 'faculty' || effectiveRole === 'staff') {
       // Regular faculty or terminated HOD: restricted to their own assigned subjects
@@ -2230,11 +2261,21 @@ router.get('/student-strength', async (req, res) => {
 
     let hodDept = '';
     if (!isPrivileged) {
-      const hodAuth = await resolveHodNominalStrengthAuthorization(db, staff);
+      const [fullStaffRows] = await db.execute('SELECT * FROM staffs WHERE id = ? LIMIT 1', [staff.id]);
+      const fullStaff = fullStaffRows[0] || staff;
+      const hodAuth = await resolveHodNominalStrengthAuthorization(db, fullStaff);
       if (!hodAuth.authorized) {
         return res.status(403).json({
           error: 'Access denied: Student strength overview is restricted to Principal, Vice Principal, Admin, and active HODs.'
         });
+      }
+      if (req.query.department && String(req.query.department).trim().toLowerCase() !== 'all') {
+        const reqDeptCan = canonicalizeDepartment(req.query.department);
+        if (!reqDeptCan || reqDeptCan !== hodAuth.hodCanonical) {
+          return res.status(403).json({
+            error: `Access denied: You may only view student strength for ${hodAuth.hodCanonical || hodAuth.hodDept}.`
+          });
+        }
       }
       hodDept = hodAuth.hodDept;
     }

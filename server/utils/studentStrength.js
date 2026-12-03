@@ -1,80 +1,24 @@
 import {
   isPGClassEntity,
   canonicalizeDepartment,
-  isClassAuthorizedForHod,
-  resolveClassOwningDepartment,
-  getActiveDepartmentHod
+  resolveClassOwningDepartment
 } from '../routes/marks.js';
+import {
+  resolveAuthoritativeHodAuthorization,
+  isClassInHodScope
+} from './hodAuthorization.js';
 
 export function normalizeClassId(value) {
   return String(value || '').trim().toUpperCase();
 }
 
 /**
- * Narrowly scoped HOD authorization check used EXCLUSIVELY by Nominal Roll
- * and Student Strength endpoints. Does NOT affect marks-entry, unlock,
- * approval, notification, or declaration workflows.
- *
- * Case 1 (department_hod_appointments exists):
- *   Strictly uses getActiveDepartmentHod() — fails closed if vacant, expired,
- *   or belonging to another staff member. Never falls back to staffs.
- * Case 2 (MySQL confirms ER_NO_SUCH_TABLE / errno 1146):
- *   Allows active staff with role === 'hod' whose canonical department matches.
- * All other DB errors fail closed (re-thrown).
+ * Authoritative HOD authorization check used by Nominal Roll and Student Strength endpoints.
+ * Delegates to resolveAuthoritativeHodAuthorization() — fails closed when the appointment
+ * registry is unavailable, vacant, expired, ambiguous, or when staff is inactive.
  */
 export async function resolveHodNominalStrengthAuthorization(db, staffRecord) {
-  if (!staffRecord || !staffRecord.id) {
-    return { authorized: false, hodCanonical: null, hodDept: '' };
-  }
-
-  if (staffRecord.is_active !== undefined && Number(staffRecord.is_active) !== 1) {
-    return { authorized: false, hodCanonical: null, hodDept: '' };
-  }
-  if (
-    staffRecord.status !== undefined &&
-    ['inactive', 'disabled', 'suspended', 'terminated'].includes(String(staffRecord.status || '').trim().toLowerCase())
-  ) {
-    return { authorized: false, hodCanonical: null, hodDept: '' };
-  }
-
-  const hodDept = staffRecord.department || '';
-  const hodCanonical = canonicalizeDepartment(hodDept);
-  if (!hodCanonical) {
-    return { authorized: false, hodCanonical: null, hodDept };
-  }
-
-  let tableExists = false;
-  try {
-    await db.execute('SELECT 1 FROM department_hod_appointments LIMIT 1');
-    tableExists = true;
-  } catch (err) {
-    const isMissingTable = Boolean(
-      err && (err.code === 'ER_NO_SUCH_TABLE' || err.errno === 1146 || err.sqlState === '42S02')
-    );
-    if (!isMissingTable) {
-      throw err;
-    }
-    tableExists = false;
-  }
-
-  if (tableExists) {
-    const activeDeptHod = await getActiveDepartmentHod(db, hodCanonical);
-    const authorized = Boolean(activeDeptHod && String(staffRecord.id) === String(activeDeptHod.id));
-    return {
-      authorized,
-      hodCanonical,
-      hodDept,
-      mode: 'APPOINTMENT_REGISTRY'
-    };
-  }
-
-  const isHodRole = String(staffRecord.role || '').trim().toLowerCase() === 'hod';
-  return {
-    authorized: isHodRole,
-    hodCanonical,
-    hodDept,
-    mode: 'MISSING_TABLE_FALLBACK'
-  };
+  return resolveAuthoritativeHodAuthorization(db, staffRecord);
 }
 
 /**
@@ -95,7 +39,7 @@ export async function computeStudentStrength(db, { isPrivileged = false, hodDept
 
   const authorizedClasses = (allClasses || []).filter(cls => {
     if (isPrivileged) return true;
-    return isClassAuthorizedForHod(cls, hodDept);
+    return isClassInHodScope(cls, hodDept);
   });
 
   if (authorizedClasses.length === 0) {
