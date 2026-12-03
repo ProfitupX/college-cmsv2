@@ -16,24 +16,76 @@ const CANONICAL_TO_DEPT_CODE = {
   'Science and Humanities': 'S&H'
 };
 
-const INACTIVE_STAFF_STATUSES = new Set(['inactive', 'disabled', 'suspended', 'terminated']);
+const VALID_SH_YEAR_LABELS = new Set(['I', '1']);
+const VALID_CORE_UG_YEAR_LABELS = new Set(['II', 'III', 'IV', '2', '3', '4']);
+const VALID_PG_YEAR_LABELS = new Set(['I', 'II', '1', '2']);
 
 /**
  * Checks whether a staff database record represents an active account.
- * Fails closed when is_active != 1 or status is an inactive/terminated state.
+ * Fails closed when:
+ *  - staffRecord or id is missing
+ *  - is_active property is present and is null, undefined, or !== 1
+ *  - status property is present and is null, undefined, empty, or !== 'active'
+ *  - neither is_active nor status is verifiable on the record (unless allowLegacyNoStatusColumns is explicitly true)
  */
-export function isStaffRecordActive(staffRecord) {
+export function isStaffRecordActive(staffRecord, { allowLegacyNoStatusColumns = false } = {}) {
   if (!staffRecord || !staffRecord.id) return false;
-  if (staffRecord.is_active !== undefined && staffRecord.is_active !== null && Number(staffRecord.is_active) !== 1) {
-    return false;
+
+  const hasIsActiveProp = Object.prototype.hasOwnProperty.call(staffRecord, 'is_active');
+  const hasStatusProp = Object.prototype.hasOwnProperty.call(staffRecord, 'status');
+
+  if (!hasIsActiveProp && !hasStatusProp) {
+    return Boolean(allowLegacyNoStatusColumns);
   }
-  if (staffRecord.status !== undefined && staffRecord.status !== null) {
-    const cleanStatus = String(staffRecord.status).trim().toLowerCase();
-    if (cleanStatus && INACTIVE_STAFF_STATUSES.has(cleanStatus)) {
+
+  if (hasIsActiveProp) {
+    if (staffRecord.is_active === null || staffRecord.is_active === undefined || staffRecord.is_active === '') {
+      return false;
+    }
+    if (Number(staffRecord.is_active) !== 1) {
       return false;
     }
   }
+
+  if (hasStatusProp) {
+    if (staffRecord.status === null || staffRecord.status === undefined) {
+      return false;
+    }
+    const cleanStatus = String(staffRecord.status).trim().toLowerCase();
+    if (cleanStatus !== 'active') {
+      return false;
+    }
+  }
+
   return true;
+}
+
+/**
+ * Verifies staff active status against the database schema.
+ * If the staff record already carries is_active or status, validates strictly via isStaffRecordActive().
+ * If neither property is present (e.g. legacy staffs schema without those columns), checks
+ * INFORMATION_SCHEMA.COLUMNS and only permits legacy mode when neither column exists in staffs.
+ */
+export async function resolveStaffActiveStatus(db, staffRecord) {
+  if (!staffRecord || !staffRecord.id) return false;
+
+  const hasIsActiveProp = Object.prototype.hasOwnProperty.call(staffRecord, 'is_active');
+  const hasStatusProp = Object.prototype.hasOwnProperty.call(staffRecord, 'status');
+
+  if (hasIsActiveProp || hasStatusProp) {
+    return isStaffRecordActive(staffRecord);
+  }
+
+  try {
+    const [cols] = await db.execute(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'staffs' AND COLUMN_NAME IN ('is_active', 'status')`
+    );
+    const hasSchemaStatusCols = Array.isArray(cols) && cols.length > 0;
+    return isStaffRecordActive(staffRecord, { allowLegacyNoStatusColumns: !hasSchemaStatusCols });
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -122,7 +174,8 @@ async function queryActiveAppointmentsForDepartment(db, canonicalDept) {
  * multiple active appointments, or department mismatches.
  */
 export async function resolveAuthoritativeHodAuthorization(db, staffRecord) {
-  if (!isStaffRecordActive(staffRecord)) {
+  const activeStaff = await resolveStaffActiveStatus(db, staffRecord);
+  if (!activeStaff) {
     return {
       authorized: false,
       hodCanonical: null,
@@ -160,7 +213,6 @@ export async function resolveAuthoritativeHodAuthorization(db, staffRecord) {
     throw err;
   }
 
-  // Filter strictly in application layer as defense-in-depth for mock DBs and edge cases
   const now = new Date();
   const validRows = (apptRows || []).filter(appt => {
     if (appt.appt_is_active !== undefined && Number(appt.appt_is_active) !== 1) return false;
@@ -195,8 +247,9 @@ export async function resolveAuthoritativeHodAuthorization(db, staffRecord) {
 
 /**
  * Determines whether a class falls within an authorized HOD's department scope:
- * - Science & Humanities HOD: First-Year UG classes ONLY (strictly excludes PG Year I).
- * - Core Engineering HOD: Own department UG Years II, III, IV + owning PG programmes.
+ * - Science & Humanities HOD: First-Year UG classes ONLY (year_label I/1, strictly excludes PG and other years).
+ * - Core Engineering HOD: Own department UG Years II, III, IV + owning PG programmes (year_label I/II).
+ * - Rejects unknown, missing, and unsupported year labels.
  */
 export function isClassInHodScope(cls, hodDept) {
   if (!cls || !hodDept) return false;
@@ -209,14 +262,16 @@ export function isClassInHodScope(cls, hodDept) {
 
   if (hodCanonical === 'Science and Humanities') {
     if (isPG) return false;
-    return yearUpper === 'I' || yearUpper === '1' || owningDept === 'Science and Humanities';
+    if (!VALID_SH_YEAR_LABELS.has(yearUpper)) return false;
+    return owningDept === 'Science and Humanities' || !owningDept || owningDept === hodCanonical;
   }
 
   if (isPG) {
+    if (!VALID_PG_YEAR_LABELS.has(yearUpper)) return false;
     return owningDept === hodCanonical;
   }
 
-  if (yearUpper === 'I' || yearUpper === '1') {
+  if (!VALID_CORE_UG_YEAR_LABELS.has(yearUpper)) {
     return false;
   }
 
@@ -224,31 +279,31 @@ export function isClassInHodScope(cls, hodDept) {
 }
 
 const LEGACY_STAFF_ID_GROUPS = [
-  { ids: ['S_CHITRA', 'FAC002'], emailSubstr: 'chithra' },
-  { ids: ['S_NAVEENKARTHICK', 'FAC_IT_103'], emailSubstr: 'naveenkarthick' },
-  { ids: ['S_MAREESWARI', 'FAC006'], emailSubstr: 'mareeswari' },
-  { ids: ['S_KARUNYA', 'FAC010', 'FAC026'], emailSubstr: 'karunya' },
-  { ids: ['S_RICHARD', 'FAC017'], emailSubstr: 'richard' },
-  { ids: ['S_KESAVA', 'FAC005'], emailSubstr: 'kesavamoorthy' },
-  { ids: ['S_UDHAYA', 'FAC004'], emailSubstr: 'udhayakumar' },
-  { ids: ['S_BHAVANI', 'FAC_IT_101'], emailSubstr: 'bhavani' },
-  { ids: ['S_VENNIMALAI', 'FAC052'], emailSubstr: 'vennimalai' },
-  { ids: ['S_RATHIMALA', 'FAC016'], emailSubstr: 'rathimala' },
-  { ids: ['S_JENIFER', 'FAC021'], emailSubstr: 'jenifer' },
-  { ids: ['S_NAGARAJAN', 'FAC053'], emailSubstr: 'nagarajan' },
-  { ids: ['S_HARIKISHORE', 'FAC054'], emailSubstr: 'harikishore' },
-  { ids: ['S_NAGARAJA', 'FAC055'], emailSubstr: 'nagaraja' },
-  { ids: ['S_SURULIMANI', 'FAC_MECH_101'], emailSubstr: 'surulimani' },
-  { ids: ['S_CHAKRAVARTHY', 'FAC_MECH_102'], emailSubstr: 'chakravarthy' },
-  { ids: ['S_ARUN', 'FAC_MECH_103'], emailSubstr: 'arunkumar' },
-  { ids: ['S_SIVAGANESAN', 'FAC_MECH_104'], emailSubstr: 'sivaganesan' },
-  { ids: ['S_RAJAKARTHICK', 'FAC_EEE_103'], emailSubstr: 'rajakarthick' },
-  { ids: ['S_MALAR', 'FAC038'], emailSubstr: 'malarvizhi' }
+  ['S_CHITRA', 'FAC002'],
+  ['S_NAVEENKARTHICK', 'FAC_IT_103'],
+  ['S_MAREESWARI', 'FAC006'],
+  ['S_KARUNYA', 'FAC010', 'FAC026'],
+  ['S_RICHARD', 'FAC017'],
+  ['S_KESAVA', 'FAC005'],
+  ['S_UDHAYA', 'FAC004'],
+  ['S_BHAVANI', 'FAC_IT_101'],
+  ['S_VENNIMALAI', 'FAC052'],
+  ['S_RATHIMALA', 'FAC016'],
+  ['S_JENIFER', 'FAC021'],
+  ['S_NAGARAJAN', 'FAC053'],
+  ['S_HARIKISHORE', 'FAC054'],
+  ['S_NAGARAJA', 'FAC055'],
+  ['S_SURULIMANI', 'FAC_MECH_101'],
+  ['S_CHAKRAVARTHY', 'FAC_MECH_102'],
+  ['S_ARUN', 'FAC_MECH_103'],
+  ['S_SIVAGANESAN', 'FAC_MECH_104'],
+  ['S_RAJAKARTHICK', 'FAC_EEE_103'],
+  ['S_MALAR', 'FAC038']
 ];
 
 /**
- * Resolves all authorized staff IDs (current ID, same-email staff records, and known legacy seed aliases)
- * for a verified staff member without granting access to unrelated staff records.
+ * Resolves all authorized staff IDs (current ID, exact normalized same-email staff records,
+ * and verified explicit legacy staff ID mappings) without email substring matching.
  */
 export async function resolveFacultyStaffIds(db, staffRecord) {
   if (!staffRecord || !staffRecord.id) return [];
@@ -266,9 +321,9 @@ export async function resolveFacultyStaffIds(db, staffRecord) {
     }
   }
 
-  for (const group of LEGACY_STAFF_ID_GROUPS) {
-    if (group.ids.includes(primaryId) || (cleanEmail && cleanEmail.includes(group.emailSubstr))) {
-      for (const aliasId of group.ids) {
+  for (const idGroup of LEGACY_STAFF_ID_GROUPS) {
+    if (idGroup.some(aliasId => idSet.has(aliasId))) {
+      for (const aliasId of idGroup) {
         idSet.add(aliasId);
       }
     }

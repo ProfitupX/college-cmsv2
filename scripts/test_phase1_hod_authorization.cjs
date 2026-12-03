@@ -29,6 +29,12 @@ const { generateAuthToken, computePasswordFingerprint } = require('../server/rou
 const statsRoutes = require('../server/routes/stats.js').default || require('../server/routes/stats.js');
 const studentsRoutes = require('../server/routes/students.js').default || require('../server/routes/students.js');
 const classesRoutes = require('../server/routes/classes.js').default || require('../server/routes/classes.js');
+const {
+  isStaffRecordActive,
+  resolveStaffActiveStatus,
+  isClassInHodScope,
+  resolveFacultyStaffIds
+} = require('../server/utils/hodAuthorization.js');
 
 dotenv.config = origDotenvConfig;
 mysql.createPool = origCreatePool;
@@ -71,7 +77,9 @@ const mockStaffs = [
   { id: 'FAC_IT_103', name: 'Mr. Naveen Karthick', role: 'faculty', department: 'Information Technology', email: 'naveen@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
   { id: 'FAC_SAME_A', name: 'Same Email A', role: 'faculty', department: 'Computer Science and Engineering', email: 'shared_fac@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
   { id: 'FAC_SAME_B', name: 'Same Email B', role: 'faculty', department: 'Information Technology', email: 'shared_fac@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
-  { id: 'FAC_UNRELATED', name: 'Unrelated Staff', role: 'faculty', department: 'Civil Engineering', email: 'unrelated@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' }
+  { id: 'FAC_UNRELATED', name: 'Unrelated Staff', role: 'faculty', department: 'Civil Engineering', email: 'unrelated@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  { id: 'FAC053', name: 'Dr. S. Nagarajan', role: 'faculty', department: 'Computer Science and Engineering', email: 'nagarajan@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' },
+  { id: 'FAC055', name: 'Mr. R. Nagaraja', role: 'faculty', department: 'Mechanical Engineering', email: 'nagaraja@nscet.org', password: STAFF_PWD, is_active: 1, status: 'active' }
 ];
 
 const pastDate = '2024-01-01 00:00:00';
@@ -94,7 +102,8 @@ const mockClasses = [
   { id: 'CL_CSE_II', name: 'CSE - II Year - III Sem', department: 'Computer Science and Engineering', year_label: 'II', semester: 3, section: 'A', academic_year: '2025-26', batch: '2024-28', class_coordinator: '', asst_coordinator: '' },
   { id: 'CL_ME_CSE_I', name: 'ME- I CSE', department: 'Computer Science and Engineering', year_label: 'I', semester: 1, section: 'A', academic_year: '2025-26', batch: '2025-27', class_coordinator: '', asst_coordinator: '' },
   { id: 'CL_IT_II', name: 'IT - II Year - III Sem', department: 'Information Technology', year_label: 'II', semester: 3, section: 'A', academic_year: '2025-26', batch: '2024-28', class_coordinator: 'FAC_IT_IC', asst_coordinator: '' },
-  { id: 'CL_SH_CSE_A', name: 'I Year CSE A', department: 'Science and Humanities', year_label: 'I', semester: 1, section: 'A', academic_year: '2025-26', batch: '2025-29', class_coordinator: '', asst_coordinator: '' }
+  { id: 'CL_SH_CSE_A', name: 'I Year CSE A', department: 'Science and Humanities', year_label: 'I', semester: 1, section: 'A', academic_year: '2025-26', batch: '2025-29', class_coordinator: '', asst_coordinator: '' },
+  { id: 'CL_MECH_INACT_CC', name: 'MECH - II Year - III Sem', department: 'Mechanical Engineering', year_label: 'II', semester: 3, section: 'A', academic_year: '2025-26', batch: '2024-28', class_coordinator: 'HOD_MECH_INACTIVE', asst_coordinator: '' }
 ];
 
 const mockStudents = [
@@ -110,7 +119,9 @@ const mockSubjects = [
   { id: 'SUB_IT_1', code: 'IT3301', name: 'Algorithms', type: 'Theory', department: 'Information Technology', class_id: 'CL_IT_II', faculty_id: 'S_NAVEENKARTHICK' },
   { id: 'SUB_IT_2', code: 'IT3302', name: 'Networks', type: 'Theory', department: 'Information Technology', class_id: 'CL_IT_II', faculty_id: 'FAC_SAME_B' },
   { id: 'SUB_SH_1', code: 'MA3151', name: 'Matrices', type: 'Theory', department: 'Science and Humanities', class_id: 'CL_SH_CSE_A', faculty_id: 'HOD_SH_ACTIVE' },
-  { id: 'SUB_MEC_1', code: 'CP4151', name: 'PG Algo', type: 'Theory', department: 'Computer Science and Engineering', class_id: 'CL_ME_CSE_I', faculty_id: 'HOD_CSE_ACTIVE' }
+  { id: 'SUB_MEC_1', code: 'CP4151', name: 'PG Algo', type: 'Theory', department: 'Computer Science and Engineering', class_id: 'CL_ME_CSE_I', faculty_id: 'HOD_CSE_ACTIVE' },
+  { id: 'SUB_INACT_HOD', code: 'CS3399', name: 'Inactive Assigned', type: 'Theory', department: 'Computer Science and Engineering', class_id: 'CL_CSE_II', faculty_id: 'HOD_MECH_INACTIVE' },
+  { id: 'SUB_FORMER_HOD', code: 'CS3302', name: 'Former HOD Own Sub', type: 'Theory', department: 'Computer Science and Engineering', class_id: 'CL_CSE_II', faculty_id: 'HOD_CSE_FORMER' }
 ];
 
 const mockSessions = [
@@ -224,12 +235,16 @@ const mockDbHandler = async (sql, params = []) => {
     return [mockStudents.filter(st => st.class_id === params[0]).map(st => ({ ...st }))];
   }
 
-  if (/SELECT COUNT\(\*\) AS (count|totalStudents|deptStudents) FROM students/i.test(norm)) {
+  if (/SELECT COUNT\((?:\*|DISTINCT st\.id|st\.id)\) AS (count|totalStudents|deptStudents) FROM students/i.test(norm)) {
     return [[{ count: mockStudents.length, totalStudents: mockStudents.length, deptStudents: 2 }]];
   }
 
   if (/SELECT COUNT\(st\.id\) AS deptStudents FROM students st/i.test(norm)) {
     return [[{ deptStudents: 2 }]];
+  }
+
+  if (/INFORMATION_SCHEMA\.COLUMNS/i.test(norm)) {
+    return [[{ COLUMN_NAME: 'is_active' }, { COLUMN_NAME: 'status' }]];
   }
 
   // Subjects queries
@@ -431,7 +446,7 @@ async function runTests() {
       const pCls = await request(server, 'GET', '/api/classes', tok);
       assert(pStr.status === 200 && pStr.data?.overallStudents === 5, `${label} sees college-wide strength (5)`);
       assert(pPub.status === 200, `${label} accesses /stats/published-analysis (200)`);
-      assert(pCls.status === 200 && (pCls.data || []).length === 4, `${label} sees all 4 classes on /api/classes`);
+      assert(pCls.status === 200 && (pCls.data || []).length === mockClasses.length, `${label} sees all ${mockClasses.length} classes on /api/classes`);
     }
     const hodPub = await request(server, 'GET', '/api/stats/published-analysis', tCseActive);
     assert(hodPub.status === 403, 'HOD denied on /stats/published-analysis (403)');
@@ -500,6 +515,43 @@ async function runTests() {
 
     const shStats = await request(server, 'GET', '/api/stats', tShActive);
     assert(shStats.status === 200 && shStats.data?.totalSubjects === 1 && shStats.data?.totalSessions === 1, 'S&H HOD /api/stats excludes PG Year I from totalSubjects (1) and totalSessions (1)');
+
+    // 10. PR #12 Follow-up Corrections: Inactive HOD Roster/Coordinator, Strict Year Scope, Nagarajan vs Nagaraja, Active Staff Verification, HOD Dashboard Scope
+    console.log('\n[10] PR #12 Follow-up Security & Scope Corrections');
+    assert((await request(server, 'GET', '/api/students?classId=CL_CSE_II&subjectId=SUB_INACT_HOD', tMechInactive)).status === 403, 'Inactive HOD with assigned subject rejected (403) on /api/students');
+    assert((await request(server, 'GET', '/api/students?classId=CL_MECH_INACT_CC', tMechInactive)).status === 403, 'Inactive HOD who is class coordinator rejected (403) on /api/students');
+    assert((await request(server, 'GET', '/api/students?classId=CL_CSE_II&subjectId=SUB_FORMER_HOD', tCseFormer)).status === 200, 'Active former HOD retains legitimate faculty access to own subject class (200)');
+
+    // Strict HOD class scope (positive & negative, unknown/missing/unsupported year labels)
+    assert(isClassInHodScope({ id: 'CL_SH_1', name: 'I Year IT', department: 'Science and Humanities', year_label: 'I' }, 'Science and Humanities') === true, 'S&H HOD accepts First-Year UG (year_label I)');
+    assert(isClassInHodScope({ id: 'CL_SH_BAD_YR', name: 'II Year SH', department: 'Science and Humanities', year_label: 'II' }, 'Science and Humanities') === false, 'S&H HOD rejects year_label II');
+    assert(isClassInHodScope({ id: 'CL_SH_MISSING', name: 'SH Missing Yr', department: 'Science and Humanities', year_label: '' }, 'Science and Humanities') === false, 'S&H HOD rejects missing year_label');
+    assert(isClassInHodScope({ id: 'CL_ME_CSE_I', name: 'ME- I CSE', department: 'Computer Science and Engineering', year_label: 'I' }, 'Science and Humanities') === false, 'S&H HOD rejects PG Year I');
+
+    assert(isClassInHodScope({ id: 'CL_CSE_II', name: 'CSE II', department: 'Computer Science and Engineering', year_label: 'II' }, 'Computer Science and Engineering') === true, 'Core CSE HOD accepts UG Year II');
+    assert(isClassInHodScope({ id: 'CL_ME_CSE_I', name: 'ME- I CSE', department: 'Computer Science and Engineering', year_label: 'I' }, 'Computer Science and Engineering') === true, 'Core CSE HOD accepts owning PG programme (ME_CSE Year I)');
+    assert(isClassInHodScope({ id: 'CL_CSE_NOYR', name: 'CSE Unknown', department: 'Computer Science and Engineering', year_label: '' }, 'Computer Science and Engineering') === false, 'Core HOD rejects missing year_label');
+    assert(isClassInHodScope({ id: 'CL_CSE_BADYR', name: 'CSE V Yr', department: 'Computer Science and Engineering', year_label: 'V' }, 'Computer Science and Engineering') === false, 'Core HOD rejects unsupported year_label V');
+    assert(isClassInHodScope({ id: 'CL_ME_SE_I', name: 'ME_SE_1', department: 'Civil Engineering', year_label: 'I' }, 'Computer Science and Engineering') === false, 'Core CSE HOD rejects Civil PG programme ME_SE');
+
+    // Legacy staff ID matching: Nagarajan vs Nagaraja (no email.includes() collision)
+    const nagarajanIds = await resolveFacultyStaffIds(db, { id: 'FAC053', email: 'nagarajan@nscet.org' });
+    const nagarajaIds = await resolveFacultyStaffIds(db, { id: 'FAC055', email: 'nagaraja@nscet.org' });
+    assert(nagarajanIds.includes('S_NAGARAJAN') && !nagarajanIds.includes('S_NAGARAJA') && !nagarajanIds.includes('FAC055'), 'Nagarajan does not inherit Nagaraja legacy staff IDs');
+    assert(nagarajaIds.includes('S_NAGARAJA') && !nagarajaIds.includes('S_NAGARAJAN') && !nagarajaIds.includes('FAC053'), 'Nagaraja does not inherit Nagarajan legacy staff IDs');
+
+    // Active staff validation: null/missing/empty values fail closed
+    assert(isStaffRecordActive({ id: 'X', is_active: null, status: 'active' }) === false, 'isStaffRecordActive fails closed on null is_active');
+    assert(isStaffRecordActive({ id: 'X', is_active: 1, status: null }) === false, 'isStaffRecordActive fails closed on null status');
+    assert(isStaffRecordActive({ id: 'X', is_active: 1, status: '' }) === false, 'isStaffRecordActive fails closed on empty status');
+    assert(isStaffRecordActive({ id: 'X' }) === false, 'isStaffRecordActive fails closed on unverifiable partial record');
+    assert((await resolveStaffActiveStatus(db, { id: 'X' })) === false, 'resolveStaffActiveStatus fails closed when schema has status cols but record omits them');
+
+    // Core HOD dashboard scope consistency (/api/stats includes UG II-IV + own PG, /api/stats/hod-marks includes own PG)
+    const cseStats = await request(server, 'GET', '/api/stats', tCseActive);
+    assert(cseStats.status === 200 && cseStats.data?.totalSubjects === 4, 'Core CSE HOD /api/stats totalSubjects includes UG II-IV + own PG (4)');
+    const cseHodMarks = await request(server, 'GET', '/api/stats/hod-marks?department=Computer%20Science%20and%20Engineering', tCseActive);
+    assert(cseHodMarks.status === 200 && (cseHodMarks.data?.years || []).some(y => y.year === 'ME- I CSE'), 'Core CSE HOD /api/stats/hod-marks includes owning PG programme ME- I CSE');
 
     console.log('\n================================================================');
     console.log(`ALL TESTS COMPLETED: ${passCount} passed, ${failCount} failed.`);

@@ -18,7 +18,7 @@ import {
 import {
   resolveAuthoritativeHodAuthorization,
   isClassInHodScope,
-  isStaffRecordActive
+  resolveStaffActiveStatus
 } from '../utils/hodAuthorization.js';
 
 const router = express.Router();
@@ -61,7 +61,8 @@ async function resolveStatsActingContext(req) {
     [staff.id]
   );
   const fullStaff = fullStaffRows[0] || staff;
-  if (!isStaffRecordActive(fullStaff)) {
+  const isStaffActive = await resolveStaffActiveStatus(db, fullStaff);
+  if (!isStaffActive) {
     const err = new Error('Unauthorized: Staff account is inactive.');
     err.status = 403;
     throw err;
@@ -256,65 +257,36 @@ router.get('/', async (req, res) => {
     let totalSubjects = 0;
     let myTeachingSubjects = 0;
     let assignedClasses = [];
-    let shScopedClassIds = null;
+    let hodScopedClassIds = null;
 
     if (role === 'hod' || ctx.isPrivileged) {
-      const dLowerDept = String(department || '').toLowerCase().trim();
-      const isFirstYearHod = department && !dLowerDept.includes('computer') && !dLowerDept.includes('data') && !dLowerDept.includes('cse') && (
-        department === 'Science and Humanities' ||
-        department === 'First Year' ||
-        dLowerDept.includes('humanities') ||
-        dLowerDept.includes('s&h') ||
-        dLowerDept.includes('science')
-      );
-
-      if (role === 'hod' && isFirstYearHod) {
-        const [allShCandidates] = await db.query('SELECT id, name, department, year_label FROM classes');
-        shScopedClassIds = (allShCandidates || [])
+      if (role === 'hod' && department) {
+        const [allDeptCandidates] = await db.query('SELECT id, name, department, year_label FROM classes');
+        hodScopedClassIds = (allDeptCandidates || [])
           .filter(cls => isClassInHodScope(cls, department))
           .map(cls => cls.id);
 
-        if (shScopedClassIds.length > 0) {
-          const shPlaceholders = shScopedClassIds.map(() => '?').join(',');
+        if (hodScopedClassIds.length > 0) {
+          const deptPlaceholders = hodScopedClassIds.map(() => '?').join(',');
           const [[{ deptStudents }]] = await db.query(
-            `SELECT COUNT(st.id) AS deptStudents
+            `SELECT COUNT(DISTINCT st.id) AS deptStudents
              FROM students st
-             WHERE st.class_id IN (${shPlaceholders})`,
-            shScopedClassIds
+             WHERE st.class_id IN (${deptPlaceholders})`,
+            hodScopedClassIds
           );
           totalStudents = deptStudents;
 
           const [[{ deptSubCount }]] = await db.query(
             `SELECT COUNT(s.id) AS deptSubCount
              FROM subjects s
-             WHERE s.class_id IN (${shPlaceholders})`,
-            shScopedClassIds
+             WHERE s.class_id IN (${deptPlaceholders})`,
+            hodScopedClassIds
           );
           totalSubjects = deptSubCount;
         } else {
           totalStudents = 0;
           totalSubjects = 0;
         }
-      } else if (role === 'hod' && department) {
-        // Core Department HODs (IT, CSE, ECE, MECH, CIVIL, etc.):
-        // Only their department AND only Years II, III, IV
-        const [[{ deptStudents }]] = await db.query(
-          `SELECT COUNT(st.id) AS deptStudents 
-           FROM students st 
-           JOIN classes c ON c.id = st.class_id 
-           WHERE (c.department LIKE ? OR c.name LIKE ?) AND c.year_label IN ('II', 'III', 'IV')`,
-          [`%${department}%`, `%${department}%`]
-        );
-        totalStudents = deptStudents;
-
-        const [[{ deptSubCount }]] = await db.query(
-          `SELECT COUNT(s.id) AS deptSubCount 
-           FROM subjects s 
-           JOIN classes c ON c.id = s.class_id 
-           WHERE (c.department LIKE ? OR c.name LIKE ?) AND c.year_label IN ('II', 'III', 'IV')`,
-          [`%${department}%`, `%${department}%`]
-        );
-        totalSubjects = deptSubCount;
       } else {
         // Admin: all students and subjects
         const [[{ count }]] = await db.query('SELECT COUNT(*) AS count FROM students');
@@ -397,23 +369,12 @@ router.get('/', async (req, res) => {
 
     if (role === 'hod' && department) {
       msJoin = 'JOIN subjects sub ON sub.id = ms.subject_id JOIN classes c ON c.id = sub.class_id';
-      const isFirstYear = (
-        department === 'Science and Humanities' ||
-        department === 'First Year' ||
-        department.toLowerCase().includes('science') ||
-        department.toLowerCase().includes('humanities')
-      );
-      if (isFirstYear) {
-        if (Array.isArray(shScopedClassIds) && shScopedClassIds.length > 0) {
-          msWhere = `c.id IN (${shScopedClassIds.map(() => '?').join(',')})`;
-          msParams = shScopedClassIds;
-        } else {
-          msWhere = '1 = 0';
-          msParams = [];
-        }
+      if (Array.isArray(hodScopedClassIds) && hodScopedClassIds.length > 0) {
+        msWhere = `c.id IN (${hodScopedClassIds.map(() => '?').join(',')})`;
+        msParams = hodScopedClassIds;
       } else {
-        msWhere = "(c.department LIKE ? OR c.name LIKE ?) AND c.year_label IN ('II', 'III', 'IV')";
-        msParams = [`%${department}%`, `%${department}%`];
+        msWhere = '1 = 0';
+        msParams = [];
       }
     } else if (staffId && !ctx.isPrivileged) {
       msJoin = 'JOIN subjects sub ON sub.id = ms.subject_id';
@@ -1423,10 +1384,11 @@ router.get('/hod-marks', async (req, res) => {
     let deptPassed = 0;
 
     if (isSH) {
-      // Science & Humanities: Display First Year Result Analysis with relevant First Year sections (strictly excluding PG programmes)
-      const [classes] = await db.query(
-        "SELECT id, name, semester, section FROM classes WHERE (department = 'Science and Humanities' OR department = 'First Year' OR year_label = 'I') AND (((id NOT LIKE 'ME!_%' ESCAPE '!' AND id NOT LIKE 'ME-%' AND id NOT LIKE 'PG!_%' ESCAPE '!' AND id NOT LIKE 'PG-%') OR id LIKE '%MECH%') AND ((name NOT LIKE 'ME!_%' ESCAPE '!' AND name NOT LIKE 'ME-%' AND name NOT LIKE 'ME %' AND name NOT LIKE 'M.E.%' AND name NOT LIKE 'M.TECH%') OR name LIKE '%MECH%' OR name LIKE '%MECHANICAL%')) ORDER BY id"
+      // Science & Humanities: First-Year UG classes via authoritative isClassInHodScope() (strictly excludes PG)
+      const [allShClasses] = await db.query(
+        'SELECT id, name, semester, section, department, year_label FROM classes ORDER BY id'
       );
+      const classes = (allShClasses || []).filter(cls => isClassInHodScope(cls, department));
 
       if (classes && classes.length > 0) {
         classes.sort((a, b) => getFirstYearSortWeight(a) - getFirstYearSortWeight(b));
@@ -1543,22 +1505,35 @@ router.get('/hod-marks', async (req, res) => {
       deptPassed = results.reduce((sum, r) => sum + r.passed, 0);
 
     } else {
-      // Core Department HODs: Strictly Years II, III, IV (Exclude First Year completely)
-      const years = ['II', 'III', 'IV'];
+      // Core Department HODs: UG Years II, III, IV + owning PG programmes via isClassInHodScope()
+      const [allDeptClasses] = await db.query(
+        'SELECT id, name, semester, department, year_label FROM classes'
+      );
+      const deptAuthorizedClasses = (allDeptClasses || []).filter(cls => isClassInHodScope(cls, department));
 
-      for (const year of years) {
-        const aliasPlaceholders = deptAliases.map(() => '?').join(',');
-        const [classes] = await db.query(
-          `SELECT id, name, semester FROM classes 
-           WHERE year_label = ? AND (department IN (${aliasPlaceholders}) OR name LIKE ?)
-             AND (((id NOT LIKE 'ME!_%' ESCAPE '!' AND id NOT LIKE 'ME-%' AND id NOT LIKE 'PG!_%' ESCAPE '!' AND id NOT LIKE 'PG-%') OR id LIKE '%MECH%') AND ((name NOT LIKE 'ME!_%' ESCAPE '!' AND name NOT LIKE 'ME-%' AND name NOT LIKE 'ME %' AND name NOT LIKE 'M.E.%' AND name NOT LIKE 'M.TECH%') OR name LIKE '%MECH%' OR name LIKE '%MECHANICAL%'))
-             AND id NOT IN ('CL_1794909988', 'CL_1794910622')`,
-          [year, ...deptAliases, branchKeyword]
-        );
+      const buckets = ['II', 'III', 'IV'].map(year => ({
+        label: year,
+        classes: deptAuthorizedClasses.filter(
+          c => !isPGClassEntity(c) && String(c.year_label || '').trim().toUpperCase() === year
+        ),
+        defaultSem: year === 'II' ? 3 : year === 'III' ? 5 : 7
+      }));
+
+      for (const pgCls of deptAuthorizedClasses.filter(c => isPGClassEntity(c))) {
+        buckets.push({
+          label: pgCls.name || `PG Year ${pgCls.year_label || 'I'}`,
+          classes: [pgCls],
+          defaultSem: pgCls.semester || 1
+        });
+      }
+
+      for (const bucket of buckets) {
+        const year = bucket.label;
+        const classes = bucket.classes;
 
         let yearStrength = 0;
         let yearPassed = 0;
-        const yearSem = classes[0]?.semester || (year === 'II' ? 3 : year === 'III' ? 5 : 7);
+        const yearSem = classes[0]?.semester || bucket.defaultSem;
 
         if (classes && classes.length > 0) {
           const classIds = classes.map(c => c.id);

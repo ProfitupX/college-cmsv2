@@ -4,7 +4,7 @@ import { getAuthenticatedUser, resolveActingStaff, isStaffClassIncharge } from '
 import {
   resolveAuthoritativeHodAuthorization,
   isClassInHodScope,
-  isStaffRecordActive,
+  resolveStaffActiveStatus,
   resolveFacultyStaffIds
 } from '../utils/hodAuthorization.js';
 
@@ -38,7 +38,8 @@ router.get('/', async (req, res) => {
 
     const [staffRows] = await db.execute('SELECT * FROM staffs WHERE id = ? LIMIT 1', [actingStaff.id]);
     const fullStaff = staffRows[0] || actingStaff;
-    if (!isStaffRecordActive(fullStaff)) {
+    const isActive = await resolveStaffActiveStatus(db, fullStaff);
+    if (!isActive) {
       return res.status(403).json({ error: 'Unauthorized: Staff account is inactive.' });
     }
 

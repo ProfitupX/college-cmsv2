@@ -18,7 +18,8 @@ import {
 } from '../utils/studentStrength.js';
 import {
   resolveAuthoritativeHodAuthorization,
-  isClassInHodScope
+  isClassInHodScope,
+  resolveStaffActiveStatus
 } from '../utils/hodAuthorization.js';
 
 export { isClassAuthorizedForHod };
@@ -119,13 +120,26 @@ router.use(async (req, res, next) => {
     });
   }
 
-  req.actingStaff = staff;
+  const staffRole = String(staff.role || '').toLowerCase();
+  if (!['admin', 'principal', 'vice_principal'].includes(staffRole)) {
+    const [fullRows] = await db.execute('SELECT * FROM staffs WHERE id = ? LIMIT 1', [staff.id]);
+    const fullStaff = fullRows[0] || staff;
+    const isActive = await resolveStaffActiveStatus(db, fullStaff);
+    if (!isActive) {
+      return res.status(403).json({
+        error: 'Unauthorized: Staff account is inactive, suspended, disabled, or terminated.'
+      });
+    }
+    req.actingStaff = fullStaff;
+  } else {
+    req.actingStaff = staff;
+  }
   req.authUser = {
     ...verified,
-    id: staff.id,
-    role: staff.role,
-    department: staff.department,
-    name: staff.name
+    id: req.actingStaff.id,
+    role: req.actingStaff.role,
+    department: req.actingStaff.department,
+    name: req.actingStaff.name
   };
   next();
 });
