@@ -271,38 +271,28 @@ export const getPGProgrammeByClass = (classObj) => {
   if (/^ME[_\-\/]MFE/i.test(idStr)) return PG_PROGRAMMES.find(p => p.code === 'ME_MFE');
 
   // 3. Name pattern match (Negative lookahead guarantees UG Mechanical is excluded)
-  if (/^MECH\b|^MECHANICAL\b/i.test(nameStr)) return null;
+  if (/^MECH([^A-Z0-9]|$)|^MECHANICAL([^A-Z0-9]|$)/i.test(nameStr)) return null;
+
+  const hasToken = (str, token) => new RegExp(`(^|[^A-Z0-9])${token}([^A-Z0-9]|$)`, 'i').test(str);
+  const hasMePrefix = /(^|[^A-Z0-9])M\.?E\.?([^A-Z0-9]|$)/i.test(nameStr);
 
   // Structural Engineering
-  if (
-    /STRUCTURAL/i.test(nameStr) ||
-    /^ME[\s_\-\/:]*SE\b/i.test(nameStr) ||
-    /\bSE[_\-\/:]?(1|I|II|III|IV)\b/i.test(nameStr) && /ME/i.test(nameStr)
-  ) {
+  if (hasToken(nameStr, 'STRUCTURAL') || (hasMePrefix && hasToken(nameStr, 'SE'))) {
     return PG_PROGRAMMES.find(p => p.code === 'ME_SE');
   }
 
   // Manufacturing Engineering
-  if (
-    /MANUFACTURING/i.test(nameStr) ||
-    /^ME[\s_\-\/:]*MFE\b/i.test(nameStr)
-  ) {
+  if (hasToken(nameStr, 'MANUFACTURING') || (hasMePrefix && hasToken(nameStr, 'MFE'))) {
     return PG_PROGRAMMES.find(p => p.code === 'ME_MFE');
   }
 
   // Embedded System Technologies
-  if (
-    /EMBEDDED/i.test(nameStr) ||
-    /^ME[\s_\-\/:]*EST\b/i.test(nameStr)
-  ) {
+  if (hasToken(nameStr, 'EMBEDDED') || (hasMePrefix && hasToken(nameStr, 'EST'))) {
     return PG_PROGRAMMES.find(p => p.code === 'ME_EST');
   }
 
   // Computer Science & Engineering (PG)
-  if (
-    (/^ME[\s_\-\/:]/i.test(nameStr) && /CSE\b|COMPUTER/i.test(nameStr)) ||
-    /\bM\.?E\.?[\s_\-]+.*(CSE|COMPUTER)/i.test(nameStr)
-  ) {
+  if (hasMePrefix && (hasToken(nameStr, 'CSE') || hasToken(nameStr, 'COMPUTER'))) {
     return PG_PROGRAMMES.find(p => p.code === 'ME_CSE');
   }
 
