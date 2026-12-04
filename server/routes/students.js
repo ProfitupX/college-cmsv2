@@ -16,6 +16,11 @@ import {
   resolveHodNominalStrengthAuthorization,
   normalizeClassId
 } from '../utils/studentStrength.js';
+import {
+  resolveAuthoritativeHodAuthorization,
+  isClassInHodScope,
+  resolveStaffActiveStatus
+} from '../utils/hodAuthorization.js';
 
 export { isClassAuthorizedForHod };
 
@@ -115,13 +120,26 @@ router.use(async (req, res, next) => {
     });
   }
 
-  req.actingStaff = staff;
+  const staffRole = String(staff.role || '').toLowerCase();
+  if (!['admin', 'principal', 'vice_principal'].includes(staffRole)) {
+    const [fullRows] = await db.execute('SELECT * FROM staffs WHERE id = ? LIMIT 1', [staff.id]);
+    const fullStaff = fullRows[0] || staff;
+    const isActive = await resolveStaffActiveStatus(db, fullStaff);
+    if (!isActive) {
+      return res.status(403).json({
+        error: 'Unauthorized: Staff account is inactive, suspended, disabled, or terminated.'
+      });
+    }
+    req.actingStaff = fullStaff;
+  } else {
+    req.actingStaff = staff;
+  }
   req.authUser = {
     ...verified,
-    id: staff.id,
-    role: staff.role,
-    department: staff.department,
-    name: staff.name
+    id: req.actingStaff.id,
+    role: req.actingStaff.role,
+    department: req.actingStaff.department,
+    name: req.actingStaff.name
   };
   next();
 });
@@ -177,19 +195,23 @@ router.get('/', async (req, res) => {
 
     // Resolve staff record and authoritative active HOD appointment
     const [staffRows] = await db.execute(
-      'SELECT id, name, short_name, class_role, department FROM staffs WHERE id = ? LIMIT 1',
+      'SELECT * FROM staffs WHERE id = ? LIMIT 1',
       [authUser.id]
     );
     const staffRecord = staffRows[0] || null;
-    const hodDept = staffRecord?.department || '';
-    const hodCanonical = canonicalizeDepartment(hodDept);
-    const activeDeptHod = hodCanonical ? await getActiveDepartmentHod(db, hodCanonical) : null;
-    const isAppointedHod = Boolean(staffRecord && activeDeptHod && String(staffRecord.id) === String(activeDeptHod.id));
+    const hodAuth = await resolveAuthoritativeHodAuthorization(db, staffRecord);
+    const hodDept = hodAuth.hodDept || staffRecord?.department || '';
+    const hodCanonical = hodAuth.hodCanonical;
+    const isAppointedHod = hodAuth.authorized;
 
     // 4. Department HOD Authorization (Appointment-based; terminated HODs fall through to faculty scope)
     if (isAppointedHod) {
-      let isAuthorized = false;
-      const isCoordinator = isFacultyClassCoordinator(targetClass, staffRecord);
+      // Target class MUST independently fall within the HOD's authorized department & UG/PG scope
+      if (!isClassInHodScope(targetClass, hodDept)) {
+        return res.status(403).json({
+          error: "Access denied: You do not have permission to view students from another department's academic programme."
+        });
+      }
 
       if (subjectId) {
         const cleanSubjectId = typeof subjectId === 'string' ? subjectId.trim() : String(subjectId).trim();
@@ -215,64 +237,6 @@ router.get('/', async (req, res) => {
         if (!sub.class_id || String(sub.class_id) !== String(cleanClassId)) {
           return res.status(403).json({
             error: 'Access denied: Subject does not belong to the requested class or has no valid class mapping.'
-          });
-        }
-
-        // 4a. Assigned faculty authorization (HOD assigned to teach this subject in this class)
-        if (sub.faculty_id && String(sub.faculty_id) === String(authUser.id)) {
-          isAuthorized = true;
-        }
-
-        // 4b. Class coordinator authority
-        if (!isAuthorized && isCoordinator) {
-          isAuthorized = true;
-        }
-
-        // 4c. Subject HOD or Class HOD authority
-        if (!isAuthorized) {
-          // Subject HOD authorization (using established marks.js department resolution)
-          if (hodCanonical) {
-            const authDept = getAuthoritativeSubjectDepartment(sub, targetClass);
-            if (authDept && authDept === hodCanonical) {
-              isAuthorized = true;
-            }
-          }
-
-          // Class HOD authorization (using standardized PG programme owning department mapping)
-          if (!isAuthorized && isClassAuthorizedForHod(targetClass, hodDept)) {
-            isAuthorized = true;
-          }
-
-          if (!isAuthorized) {
-            return res.status(403).json({
-              error: "Access denied: You do not have permission to view students from another department's academic programme."
-            });
-          }
-        }
-      } else {
-        // Fallback when subjectId is not provided:
-        // Check class-level HOD authority, coordinator assignment, or assigned teaching subjects
-        if (isClassAuthorizedForHod(targetClass, hodDept)) {
-          isAuthorized = true;
-        }
-
-        if (!isAuthorized && isCoordinator) {
-          isAuthorized = true;
-        }
-
-        if (!isAuthorized) {
-          const [assignedSubs] = await db.execute(
-            'SELECT id FROM subjects WHERE class_id = ? AND faculty_id = ? LIMIT 1',
-            [cleanClassId, authUser.id]
-          );
-          if (assignedSubs.length > 0) {
-            isAuthorized = true;
-          }
-        }
-
-        if (!isAuthorized) {
-          return res.status(403).json({
-            error: "Access denied: You do not have permission to view students from another department's academic programme."
           });
         }
       }
@@ -511,7 +475,7 @@ router.get('/nominal-roll', async (req, res) => {
 
     const authorizedClasses = (allClasses || []).filter(cls => {
       if (isPrivileged) return true;
-      return isClassAuthorizedForHod(cls, hodDept);
+      return isClassInHodScope(cls, hodDept);
     });
 
     if (!isPrivileged && reqClassId && reqClassId !== 'all') {

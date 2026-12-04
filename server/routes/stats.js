@@ -15,6 +15,11 @@ import {
   computeStudentStrength,
   resolveHodNominalStrengthAuthorization
 } from '../utils/studentStrength.js';
+import {
+  resolveAuthoritativeHodAuthorization,
+  isClassInHodScope,
+  resolveStaffActiveStatus
+} from '../utils/hodAuthorization.js';
 
 const router = express.Router();
 
@@ -51,33 +56,40 @@ async function resolveStatsActingContext(req) {
     };
   }
 
-  const staffDeptCanonical = canonicalizeDepartment(staff.department);
-  const activeDeptHod = staffDeptCanonical ? await getActiveDepartmentHod(db, staffDeptCanonical) : null;
-  const isAppointedHod = Boolean(activeDeptHod && String(staff.id) === String(activeDeptHod.id));
+  const [fullStaffRows] = await db.execute(
+    'SELECT * FROM staffs WHERE id = ? LIMIT 1',
+    [staff.id]
+  );
+  const fullStaff = fullStaffRows[0] || staff;
+  const isStaffActive = await resolveStaffActiveStatus(db, fullStaff);
+  if (!isStaffActive) {
+    const err = new Error('Unauthorized: Staff account is inactive.');
+    err.status = 403;
+    throw err;
+  }
+
+  const hodAuth = await resolveAuthoritativeHodAuthorization(db, fullStaff);
+  const isAppointedHod = hodAuth.authorized;
 
   let isClassCoordinator = false;
   let coordinatedClassIds = [];
   if (!isAppointedHod) {
-    const [staffMetaRows] = await db.execute(
-      'SELECT class_role FROM staffs WHERE id = ? LIMIT 1',
-      [staff.id]
-    );
     const [assignedClasses] = await db.execute(
       "SELECT id, class_coordinator, asst_coordinator FROM classes WHERE (class_coordinator IS NOT NULL AND TRIM(class_coordinator) <> '') OR (asst_coordinator IS NOT NULL AND TRIM(asst_coordinator) <> '')"
     );
     coordinatedClassIds = assignedClasses
-      .filter(c => isStaffClassIncharge(c, staff))
+      .filter(c => isStaffClassIncharge(c, fullStaff))
       .map(c => c.id);
     isClassCoordinator =
       staffRole === 'class_coordinator' ||
-      isApprovedCoordinatorClassRole(staffMetaRows[0]?.class_role) ||
+      isApprovedCoordinatorClassRole(fullStaff.class_role) ||
       coordinatedClassIds.length > 0;
   }
 
   return {
     effectiveRole: isAppointedHod ? 'hod' : (isClassCoordinator ? 'class_coordinator' : 'faculty'),
-    effectiveDept: staff.department || '',
-    effectiveStaffId: staff.id,
+    effectiveDept: isAppointedHod ? hodAuth.hodDept : (fullStaff.department || ''),
+    effectiveStaffId: fullStaff.id,
     isPrivileged: false,
     isAppointedHod,
     isClassCoordinator,
@@ -86,74 +98,58 @@ async function resolveStatsActingContext(req) {
 }
 
 async function computeYearPerformance({ role, department, staffId }) {
-  const dLower = String(department || '').toLowerCase().trim();
-  const isSH = department && !dLower.includes('computer') && !dLower.includes('data') && !dLower.includes('cse') && (
-    department === 'Science and Humanities' ||
-    department === 'First Year' ||
-    dLower.includes('humanities') ||
-    dLower.includes('s&h') ||
-    dLower.includes('science')
-  );
+  let buckets = [];
 
-  let targetYears = ['I', 'II', 'III', 'IV'];
-  if (role === 'hod' && isSH) {
-    targetYears = ['I'];
-  } else if (role === 'hod' && department) {
-    targetYears = ['II', 'III', 'IV'];
+  if (role === 'hod' && department) {
+    const [allClasses] = await db.query('SELECT id, name, department, year_label FROM classes');
+    const hodAuthorizedClasses = (allClasses || []).filter(cls => isClassInHodScope(cls, department));
+    const hodCanonical = canonicalizeDepartment(department);
+
+    if (hodCanonical === 'Science and Humanities') {
+      buckets.push({
+        name: 'I',
+        classes: hodAuthorizedClasses.filter(c => !isPGClassEntity(c) && ['I', '1'].includes(String(c.year_label || '').trim().toUpperCase()))
+      });
+    } else {
+      for (const year of ['II', 'III', 'IV']) {
+        buckets.push({
+          name: year,
+          classes: hodAuthorizedClasses.filter(c => !isPGClassEntity(c) && String(c.year_label || '').trim().toUpperCase() === year)
+        });
+      }
+      for (const pgCls of hodAuthorizedClasses.filter(c => isPGClassEntity(c))) {
+        buckets.push({
+          name: pgCls.name || `PG Year ${pgCls.year_label || 'I'}`,
+          classes: [pgCls]
+        });
+      }
+    }
+  } else {
+    const targetYears = ['I', 'II', 'III', 'IV'];
+    for (const year of targetYears) {
+      let classes = [];
+      if (staffId && role !== 'admin' && role !== 'principal' && role !== 'vice_principal') {
+        [classes] = await db.query(
+          `SELECT DISTINCT c.id FROM classes c
+           JOIN subjects s ON s.class_id = c.id
+           WHERE c.year_label = ? AND (s.faculty_id = ? OR c.class_coordinator LIKE ?)`,
+          [year, staffId, `%${staffId}%`]
+        );
+      } else {
+        [classes] = await db.query(
+          `SELECT id FROM classes WHERE year_label = ?`,
+          [year]
+        );
+      }
+      buckets.push({ name: year, classes: classes || [] });
+    }
   }
 
   const results = [];
 
-  for (const year of targetYears) {
-    let classes = [];
-    if (role === 'hod' && isSH) {
-      [classes] = await db.query(
-        "SELECT id FROM classes WHERE (department = 'Science and Humanities' OR department = 'First Year' OR year_label = 'I') AND year_label = ?",
-        [year]
-      );
-    } else if (role === 'hod' && department) {
-      let branchKeyword = `%${department}%`;
-      let deptAliases = [department];
-      if (department.toLowerCase().includes('information') || department.toLowerCase() === 'it') {
-        branchKeyword = '%IT%';
-        deptAliases = ['Information Technology', 'IT'];
-      } else if (department.toLowerCase().includes('computer') || department.toLowerCase() === 'cse') {
-        branchKeyword = '%CSE%';
-        deptAliases = ['Computer Science and Engineering', 'CSE'];
-      } else if (department.toLowerCase().includes('artificial') || department.toLowerCase().includes('data science') || department.toLowerCase() === 'aids') {
-        branchKeyword = '%AI%';
-        deptAliases = ['Artificial Intelligence and Data Science', 'AI&DS', 'AI & DS', 'AIDS'];
-      } else if (department.toLowerCase().includes('electronic') || department.toLowerCase() === 'ece') {
-        branchKeyword = '%ECE%';
-        deptAliases = ['Electronics and Communication Engineering', 'ECE'];
-      } else if (department.toLowerCase().includes('electrical') || department.toLowerCase() === 'eee') {
-        branchKeyword = '%EEE%';
-        deptAliases = ['Electrical and Electronics Engineering', 'EEE'];
-      } else if (department.toLowerCase().includes('mech')) {
-        branchKeyword = '%Mech%';
-        deptAliases = ['Mechanical Engineering', 'Mech', 'Mechanical'];
-      } else if (department.toLowerCase().includes('civil')) {
-        branchKeyword = '%Civil%';
-        deptAliases = ['Civil Engineering', 'Civil'];
-      }
-      const aliasPlaceholders = deptAliases.map(() => '?').join(',');
-      [classes] = await db.query(
-        `SELECT id FROM classes WHERE year_label = ? AND (department IN (${aliasPlaceholders}) OR name LIKE ?)`,
-        [year, ...deptAliases, branchKeyword]
-      );
-    } else if (staffId && role !== 'admin' && role !== 'principal' && role !== 'vice_principal') {
-      [classes] = await db.query(
-        `SELECT DISTINCT c.id FROM classes c 
-         JOIN subjects s ON s.class_id = c.id 
-         WHERE c.year_label = ? AND (s.faculty_id = ? OR c.class_coordinator LIKE ?)`,
-        [year, staffId, `%${staffId}%`]
-      );
-    } else {
-      [classes] = await db.query(
-        `SELECT id FROM classes WHERE year_label = ?`,
-        [year]
-      );
-    }
+  for (const bucket of buckets) {
+    const year = bucket.name;
+    const classes = bucket.classes;
 
     if (!classes || classes.length === 0) {
       results.push({ name: year, value: 0 });
@@ -233,58 +229,48 @@ router.get('/', async (req, res) => {
     const department = ctx.effectiveDept;
     const staffId = ctx.effectiveStaffId;
 
+    if (!ctx.isPrivileged && role === 'hod' && req.query.department && String(req.query.department).trim().toLowerCase() !== 'all') {
+      const reqDeptCan = canonicalizeDepartment(req.query.department);
+      const effDeptCan = canonicalizeDepartment(department);
+      if (!reqDeptCan || !effDeptCan || reqDeptCan !== effDeptCan) {
+        return res.status(403).json({ error: 'Forbidden: You may only view statistics for your own department.' });
+      }
+    }
+
     let totalStudents = 0;
     let totalSubjects = 0;
     let myTeachingSubjects = 0;
     let assignedClasses = [];
+    let hodScopedClassIds = null;
 
     if (role === 'hod' || ctx.isPrivileged) {
-      const dLowerDept = String(department || '').toLowerCase().trim();
-      const isFirstYearHod = department && !dLowerDept.includes('computer') && !dLowerDept.includes('data') && !dLowerDept.includes('cse') && (
-        department === 'Science and Humanities' ||
-        department === 'First Year' ||
-        dLowerDept.includes('humanities') ||
-        dLowerDept.includes('s&h') ||
-        dLowerDept.includes('science')
-      );
+      if (role === 'hod' && department) {
+        const [allDeptCandidates] = await db.query('SELECT id, name, department, year_label FROM classes');
+        hodScopedClassIds = (allDeptCandidates || [])
+          .filter(cls => isClassInHodScope(cls, department))
+          .map(cls => cls.id);
 
-      if (role === 'hod' && isFirstYearHod) {
-        // First Year HOD: Only 1st Year department classes and students
-        const [[{ deptStudents }]] = await db.query(
-          `SELECT COUNT(st.id) AS deptStudents 
-           FROM students st 
-           JOIN classes c ON c.id = st.class_id 
-           WHERE c.department = 'Science and Humanities' OR c.department = 'First Year' OR c.year_label = 'I'`
-        );
-        totalStudents = deptStudents;
+        if (hodScopedClassIds.length > 0) {
+          const deptPlaceholders = hodScopedClassIds.map(() => '?').join(',');
+          const [[{ deptStudents }]] = await db.query(
+            `SELECT COUNT(DISTINCT st.id) AS deptStudents
+             FROM students st
+             WHERE st.class_id IN (${deptPlaceholders})`,
+            hodScopedClassIds
+          );
+          totalStudents = deptStudents;
 
-        const [[{ deptSubCount }]] = await db.query(
-          `SELECT COUNT(s.id) AS deptSubCount 
-           FROM subjects s 
-           JOIN classes c ON c.id = s.class_id 
-           WHERE c.department = 'Science and Humanities' OR c.department = 'First Year' OR c.year_label = 'I'`
-        );
-        totalSubjects = deptSubCount;
-      } else if (role === 'hod' && department) {
-        // Core Department HODs (IT, CSE, ECE, MECH, CIVIL, etc.):
-        // Only their department AND only Years II, III, IV
-        const [[{ deptStudents }]] = await db.query(
-          `SELECT COUNT(st.id) AS deptStudents 
-           FROM students st 
-           JOIN classes c ON c.id = st.class_id 
-           WHERE (c.department LIKE ? OR c.name LIKE ?) AND c.year_label IN ('II', 'III', 'IV')`,
-          [`%${department}%`, `%${department}%`]
-        );
-        totalStudents = deptStudents;
-
-        const [[{ deptSubCount }]] = await db.query(
-          `SELECT COUNT(s.id) AS deptSubCount 
-           FROM subjects s 
-           JOIN classes c ON c.id = s.class_id 
-           WHERE (c.department LIKE ? OR c.name LIKE ?) AND c.year_label IN ('II', 'III', 'IV')`,
-          [`%${department}%`, `%${department}%`]
-        );
-        totalSubjects = deptSubCount;
+          const [[{ deptSubCount }]] = await db.query(
+            `SELECT COUNT(s.id) AS deptSubCount
+             FROM subjects s
+             WHERE s.class_id IN (${deptPlaceholders})`,
+            hodScopedClassIds
+          );
+          totalSubjects = deptSubCount;
+        } else {
+          totalStudents = 0;
+          totalSubjects = 0;
+        }
       } else {
         // Admin: all students and subjects
         const [[{ count }]] = await db.query('SELECT COUNT(*) AS count FROM students');
@@ -367,18 +353,12 @@ router.get('/', async (req, res) => {
 
     if (role === 'hod' && department) {
       msJoin = 'JOIN subjects sub ON sub.id = ms.subject_id JOIN classes c ON c.id = sub.class_id';
-      const isFirstYear = (
-        department === 'Science and Humanities' ||
-        department === 'First Year' ||
-        department.toLowerCase().includes('science') ||
-        department.toLowerCase().includes('humanities')
-      );
-      if (isFirstYear) {
-        msWhere = "(c.department = 'Science and Humanities' OR c.department = 'First Year' OR c.year_label = 'I')";
-        msParams = [];
+      if (Array.isArray(hodScopedClassIds) && hodScopedClassIds.length > 0) {
+        msWhere = `c.id IN (${hodScopedClassIds.map(() => '?').join(',')})`;
+        msParams = hodScopedClassIds;
       } else {
-        msWhere = "(c.department LIKE ? OR c.name LIKE ?) AND c.year_label IN ('II', 'III', 'IV')";
-        msParams = [`%${department}%`, `%${department}%`];
+        msWhere = '1 = 0';
+        msParams = [];
       }
     } else if (staffId && !ctx.isPrivileged) {
       msJoin = 'JOIN subjects sub ON sub.id = ms.subject_id';
@@ -1388,10 +1368,11 @@ router.get('/hod-marks', async (req, res) => {
     let deptPassed = 0;
 
     if (isSH) {
-      // Science & Humanities: Display First Year Result Analysis with relevant First Year sections (strictly excluding PG programmes)
-      const [classes] = await db.query(
-        "SELECT id, name, semester, section FROM classes WHERE (department = 'Science and Humanities' OR department = 'First Year' OR year_label = 'I') AND (((id NOT LIKE 'ME!_%' ESCAPE '!' AND id NOT LIKE 'ME-%' AND id NOT LIKE 'PG!_%' ESCAPE '!' AND id NOT LIKE 'PG-%') OR id LIKE '%MECH%') AND ((name NOT LIKE 'ME!_%' ESCAPE '!' AND name NOT LIKE 'ME-%' AND name NOT LIKE 'ME %' AND name NOT LIKE 'M.E.%' AND name NOT LIKE 'M.TECH%') OR name LIKE '%MECH%' OR name LIKE '%MECHANICAL%')) ORDER BY id"
+      // Science & Humanities: First-Year UG classes via authoritative isClassInHodScope() (strictly excludes PG)
+      const [allShClasses] = await db.query(
+        'SELECT id, name, semester, section, department, year_label FROM classes ORDER BY id'
       );
+      const classes = (allShClasses || []).filter(cls => isClassInHodScope(cls, department));
 
       if (classes && classes.length > 0) {
         classes.sort((a, b) => getFirstYearSortWeight(a) - getFirstYearSortWeight(b));
@@ -1508,22 +1489,35 @@ router.get('/hod-marks', async (req, res) => {
       deptPassed = results.reduce((sum, r) => sum + r.passed, 0);
 
     } else {
-      // Core Department HODs: Strictly Years II, III, IV (Exclude First Year completely)
-      const years = ['II', 'III', 'IV'];
+      // Core Department HODs: UG Years II, III, IV + owning PG programmes via isClassInHodScope()
+      const [allDeptClasses] = await db.query(
+        'SELECT id, name, semester, department, year_label FROM classes'
+      );
+      const deptAuthorizedClasses = (allDeptClasses || []).filter(cls => isClassInHodScope(cls, department));
 
-      for (const year of years) {
-        const aliasPlaceholders = deptAliases.map(() => '?').join(',');
-        const [classes] = await db.query(
-          `SELECT id, name, semester FROM classes 
-           WHERE year_label = ? AND (department IN (${aliasPlaceholders}) OR name LIKE ?)
-             AND (((id NOT LIKE 'ME!_%' ESCAPE '!' AND id NOT LIKE 'ME-%' AND id NOT LIKE 'PG!_%' ESCAPE '!' AND id NOT LIKE 'PG-%') OR id LIKE '%MECH%') AND ((name NOT LIKE 'ME!_%' ESCAPE '!' AND name NOT LIKE 'ME-%' AND name NOT LIKE 'ME %' AND name NOT LIKE 'M.E.%' AND name NOT LIKE 'M.TECH%') OR name LIKE '%MECH%' OR name LIKE '%MECHANICAL%'))
-             AND id NOT IN ('CL_1794909988', 'CL_1794910622')`,
-          [year, ...deptAliases, branchKeyword]
-        );
+      const buckets = ['II', 'III', 'IV'].map(year => ({
+        label: year,
+        classes: deptAuthorizedClasses.filter(
+          c => !isPGClassEntity(c) && String(c.year_label || '').trim().toUpperCase() === year
+        ),
+        defaultSem: year === 'II' ? 3 : year === 'III' ? 5 : 7
+      }));
+
+      for (const pgCls of deptAuthorizedClasses.filter(c => isPGClassEntity(c))) {
+        buckets.push({
+          label: pgCls.name || `PG Year ${pgCls.year_label || 'I'}`,
+          classes: [pgCls],
+          defaultSem: pgCls.semester || 1
+        });
+      }
+
+      for (const bucket of buckets) {
+        const year = bucket.label;
+        const classes = bucket.classes;
 
         let yearStrength = 0;
         let yearPassed = 0;
-        const yearSem = classes[0]?.semester || (year === 'II' ? 3 : year === 'III' ? 5 : 7);
+        const yearSem = classes[0]?.semester || bucket.defaultSem;
 
         if (classes && classes.length > 0) {
           const classIds = classes.map(c => c.id);
@@ -1683,23 +1677,35 @@ router.get('/assessment-status', async (req, res) => {
         whereClauses.push('1 = 0');
       }
     } else if (effectiveRole === 'hod') {
-      // HOD scope: strictly derived from verified staff department (never client queryDept)
-      const targetDept = ctx.effectiveDept || '';
-      const dLower = targetDept.toLowerCase();
-      const isSH = !dLower.includes('computer') && !dLower.includes('data') && !dLower.includes('cse') && (
-        dLower.includes('science') || dLower.includes('humanities') || dLower.includes('first year') || dLower.includes('s&h')
-      );
-
-      if (isSH) {
-        whereClauses.push(`(c.department = 'Science and Humanities' OR c.department = 'First Year' OR c.year_label = 'I')`);
-      } else {
-        whereClauses.push(`(c.department LIKE ? OR s.department LIKE ?) AND (c.year_label != 'I' OR c.year_label IS NULL)`);
-        params.push(`%${targetDept}%`, `%${targetDept}%`);
+      const hodDeptCanonical = canonicalizeDepartment(ctx.effectiveDept);
+      if (queryDept && String(queryDept).trim().toLowerCase() !== 'all') {
+        const reqDeptCanonical = canonicalizeDepartment(queryDept);
+        if (!reqDeptCanonical || !hodDeptCanonical || reqDeptCanonical !== hodDeptCanonical) {
+          return res.status(403).json({
+            error: 'Forbidden: You may only view assessment status for your own department.'
+          });
+        }
       }
 
-      if (queryClassId) {
-        whereClauses.push('c.id = ?');
-        params.push(queryClassId);
+      const [allClasses] = await db.execute('SELECT id, name, department, year_label FROM classes');
+      const allowedHodClassIds = (allClasses || [])
+        .filter(cls => isClassInHodScope(cls, ctx.effectiveDept))
+        .map(cls => cls.id);
+
+      if (queryClassId && queryClassId !== 'all') {
+        if (allowedHodClassIds.includes(queryClassId)) {
+          whereClauses.push('c.id = ?');
+          params.push(queryClassId);
+        } else {
+          return res.status(403).json({
+            error: 'Forbidden: Requested class does not belong to your authorized department.'
+          });
+        }
+      } else if (allowedHodClassIds.length > 0) {
+        whereClauses.push('c.id IN (' + allowedHodClassIds.map(() => '?').join(',') + ')');
+        params.push(...allowedHodClassIds);
+      } else {
+        whereClauses.push('1 = 0');
       }
     } else if (effectiveRole === 'faculty' || effectiveRole === 'staff') {
       // Regular faculty or terminated HOD: restricted to their own assigned subjects
@@ -2230,11 +2236,21 @@ router.get('/student-strength', async (req, res) => {
 
     let hodDept = '';
     if (!isPrivileged) {
-      const hodAuth = await resolveHodNominalStrengthAuthorization(db, staff);
+      const [fullStaffRows] = await db.execute('SELECT * FROM staffs WHERE id = ? LIMIT 1', [staff.id]);
+      const fullStaff = fullStaffRows[0] || staff;
+      const hodAuth = await resolveHodNominalStrengthAuthorization(db, fullStaff);
       if (!hodAuth.authorized) {
         return res.status(403).json({
           error: 'Access denied: Student strength overview is restricted to Principal, Vice Principal, Admin, and active HODs.'
         });
+      }
+      if (req.query.department && String(req.query.department).trim().toLowerCase() !== 'all') {
+        const reqDeptCan = canonicalizeDepartment(req.query.department);
+        if (!reqDeptCan || reqDeptCan !== hodAuth.hodCanonical) {
+          return res.status(403).json({
+            error: `Access denied: You may only view student strength for ${hodAuth.hodCanonical || hodAuth.hodDept}.`
+          });
+        }
       }
       hodDept = hodAuth.hodDept;
     }
