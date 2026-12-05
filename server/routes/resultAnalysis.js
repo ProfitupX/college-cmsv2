@@ -208,6 +208,29 @@ function buildComparison(ia1, ia2) {
   };
 }
 
+function resolveClassAcademicYearScope({ cls, clsSem, activeCycle, headerByScope, filterAcademicYear }) {
+  const activeAY = String(activeCycle?.academicYear || '').trim();
+  const classNativeAY = String(cls?.academic_year || '').trim();
+
+  if (filterAcademicYear && filterAcademicYear !== 'all') {
+    const hasFilterHeader = headerByScope.has(`${filterAcademicYear}::${clsSem}::${cls.id}`);
+    const matchesClassNative = classNativeAY === filterAcademicYear;
+    const matchesActiveCycle = activeAY === filterAcademicYear;
+    if (!hasFilterHeader && !matchesClassNative && !matchesActiveCycle) {
+      return { included: false, effectiveAY: filterAcademicYear };
+    }
+    return { included: true, effectiveAY: filterAcademicYear };
+  }
+
+  if (activeAY && headerByScope.has(`${activeAY}::${clsSem}::${cls.id}`)) {
+    return { included: true, effectiveAY: activeAY };
+  }
+  if (classNativeAY) {
+    return { included: true, effectiveAY: classNativeAY };
+  }
+  return { included: true, effectiveAY: activeAY };
+}
+
 /**
  * Evaluates IA1 or IA2 using ONLY session_attendance.internal_exam_mark.
  * Threshold: >= 50 PASS; < 50 FAIL.
@@ -334,11 +357,13 @@ router.get('/hod-selection', async (req, res) => {
     }
 
     const headerByScope = new Map();
+    const academicYearsSet = new Set();
+    if (activeCycle.academicYear) academicYearsSet.add(String(activeCycle.academicYear).trim());
     for (const h of savedHeaders) {
       headerByScope.set(`${h.academic_year}::${h.semester}::${h.class_id}`, h);
+      if (h.academic_year) academicYearsSet.add(String(h.academic_year).trim());
     }
 
-    const academicYearsSet = new Set();
     const regulationsSet = new Set();
     const programmesSet = new Set();
     const yearsSet = new Set();
@@ -348,23 +373,30 @@ router.get('/hod-selection', async (req, res) => {
 
     for (const cls of scopedClasses) {
       const meta = resolveClassMetadata(cls);
-      const clsAcademicYear = String(activeCycle.academicYear || cls.academic_year || '').trim();
       const clsSemester = Number.parseInt(cls.semester, 10) || 1;
+      if (cls.academic_year) academicYearsSet.add(String(cls.academic_year).trim());
 
-      if (clsAcademicYear) academicYearsSet.add(clsAcademicYear);
+      const ayScope = resolveClassAcademicYearScope({
+        cls,
+        clsSem: clsSemester,
+        activeCycle,
+        headerByScope,
+        filterAcademicYear
+      });
+
       regulationsSet.add(meta.regulation);
       programmesSet.add(meta.programmeGroup);
       yearsSet.add(meta.yearLabel);
       semestersSet.add(clsSemester);
 
-      if (filterAcademicYear && filterAcademicYear !== 'all' && clsAcademicYear !== filterAcademicYear) continue;
+      if (!ayScope.included) continue;
       if (filterRegulation && filterRegulation !== 'all' && meta.regulation !== filterRegulation) continue;
       if (filterProgramme && filterProgramme !== 'ALL' && meta.programmeGroup !== filterProgramme && meta.programme.toUpperCase() !== filterProgramme) continue;
       if (filterYearLabel && filterYearLabel !== 'ALL' && meta.yearLabel !== filterYearLabel) continue;
       if (filterSemester && !Number.isNaN(filterSemester) && clsSemester !== filterSemester) continue;
       if (filterClassId && filterClassId !== 'all' && cls.id !== filterClassId) continue;
 
-      const effectiveAY = (filterAcademicYear && filterAcademicYear !== 'all') ? filterAcademicYear : clsAcademicYear;
+      const effectiveAY = ayScope.effectiveAY;
       const header = headerByScope.get(`${effectiveAY}::${clsSemester}::${cls.id}`) || null;
       const selectedSet = header ? (subjectsByHeader.get(header.id) || new Set()) : new Set();
 
@@ -454,7 +486,7 @@ router.put('/hod-selection', async (req, res) => {
     }
 
     const activeCycle = await safeGetActiveCycle();
-    const resolvedAY = String(academicYear || activeCycle.academicYear || cls.academic_year || '').trim();
+    const resolvedAY = String(academicYear || cls.academic_year || activeCycle.academicYear || '').trim();
     const resolvedSem = Number.parseInt(semester ?? cls.semester, 10);
     if (!resolvedAY) {
       return res.status(400).json({ error: 'academicYear is required.' });
@@ -471,7 +503,7 @@ router.put('/hod-selection', async (req, res) => {
     }
 
     // Validate academicYear against permitted academic-year configuration
-    // (active cycle academicYear, configured academic_years rows, or the class's own academic_year)
+    // Fail safely (never fail open) if authoritative academic-year configuration is unavailable.
     const permittedAcademicYears = new Set();
     if (activeCycle.academicYear) permittedAcademicYears.add(String(activeCycle.academicYear).trim());
     if (cls.academic_year) permittedAcademicYears.add(String(cls.academic_year).trim());
@@ -484,7 +516,14 @@ router.put('/hod-selection', async (req, res) => {
       if (!isMissingTableError(ayErr)) throw ayErr;
     }
 
-    if (permittedAcademicYears.size > 0 && !permittedAcademicYears.has(resolvedAY)) {
+    if (permittedAcademicYears.size === 0) {
+      return res.status(503).json({
+        error: 'Authoritative academic-year configuration is unavailable. Configure academic_years or class academic_year before saving selection.',
+        code: 'ACADEMIC_YEAR_CONFIG_UNAVAILABLE'
+      });
+    }
+
+    if (!permittedAcademicYears.has(resolvedAY)) {
       return res.status(400).json({
         error: `Academic year '${resolvedAY}' is not a valid configured academic year for class '${cls.name}'.`
       });
@@ -640,8 +679,11 @@ async function computeScopedResultAnalysis({
   }
 
   const headerByScope = new Map();
+  const academicYearsSet = new Set();
+  if (activeCycle?.academicYear) academicYearsSet.add(String(activeCycle.academicYear).trim());
   for (const h of savedHeaders) {
     headerByScope.set(`${h.academic_year}::${h.semester}::${h.class_id}`, h);
+    if (h.academic_year) academicYearsSet.add(String(h.academic_year).trim());
   }
 
   const [sessionRows] = await db.execute(
@@ -685,22 +727,28 @@ async function computeScopedResultAnalysis({
   const deptBuckets = new Map();
   const hodStatusBuckets = new Map();
   const classWise = [];
-  const academicYearsSet = new Set();
 
   for (const cls of (classesToAnalyze || [])) {
     const meta = resolveClassMetadata(cls);
-    const clsAY = String(activeCycle.academicYear || cls.academic_year || '').trim();
     const clsSem = Number.parseInt(cls.semester, 10) || 1;
-    if (clsAY) academicYearsSet.add(clsAY);
+    if (cls.academic_year) academicYearsSet.add(String(cls.academic_year).trim());
 
-    if (filterAcademicYear && filterAcademicYear !== 'all' && clsAY !== filterAcademicYear) continue;
+    const ayScope = resolveClassAcademicYearScope({
+      cls,
+      clsSem,
+      activeCycle,
+      headerByScope,
+      filterAcademicYear
+    });
+
+    if (!ayScope.included) continue;
     if (filterRegulation !== 'all' && meta.regulation !== filterRegulation) continue;
     if (filterDepartment !== 'all' && canonicalizeDepartment(filterDepartment) !== meta.owningDepartment && filterDepartment !== meta.owningDepartment) continue;
     if (filterYearLabel !== 'ALL' && meta.yearLabel !== filterYearLabel) continue;
     if (filterSemester && !Number.isNaN(filterSemester) && clsSem !== filterSemester) continue;
 
     totalClasses++;
-    const effectiveAY = (filterAcademicYear && filterAcademicYear !== 'all') ? filterAcademicYear : clsAY;
+    const effectiveAY = ayScope.effectiveAY;
     const header = headerByScope.get(`${effectiveAY}::${clsSem}::${cls.id}`) || null;
     const selectedSubjectIds = header ? (subjectsByHeader.get(header.id) || []) : [];
 

@@ -26,7 +26,9 @@ mysql.createPool = () => {
 const express = require('../server/node_modules/express');
 const db = require('../server/db.js').default || require('../server/db.js');
 const { generateAuthToken, computePasswordFingerprint } = require('../server/routes/auth.js');
-const resultAnalysisRoutes = require('../server/routes/resultAnalysis.js').default || require('../server/routes/resultAnalysis.js');
+const resultAnalysisModule = require('../server/routes/resultAnalysis.js');
+const resultAnalysisRoutes = resultAnalysisModule.default || resultAnalysisModule;
+const { evaluateAssessmentFromExamMarks } = resultAnalysisModule;
 
 dotenv.config = origDotenvConfig;
 mysql.createPool = origCreatePool;
@@ -59,7 +61,8 @@ const CLASSES = [
   { id: 'CL_SH_1', name: 'I - B.E. (CSE-A)', department: 'Science and Humanities', year_label: 'I', semester: 1, section: 'A', academic_year: '2026-2027', batch: '2026-2030', class_coordinator: 'Unique Coordinator', asst_coordinator: '' },
   { id: 'CL_CSE_3', name: 'CSE - III Year', department: 'Computer Science and Engineering', year_label: 'III', semester: 5, section: 'A', academic_year: '2026-2027', batch: '2024-2028', class_coordinator: 'FAC_1', asst_coordinator: '' },
   { id: 'CL_PG_CSE', name: 'ME CSE - I Year', department: 'Computer Science and Engineering', year_label: 'I', semester: 1, section: 'A', academic_year: '2025-2026', batch: '2026-2028', class_coordinator: '', asst_coordinator: '' },
-  { id: 'CL_ECE_2', name: 'ECE - II Year', department: 'Electronics and Communication Engineering', year_label: 'II', semester: 3, section: 'A', academic_year: '2026-2027', batch: '2025-2029', class_coordinator: 'S. Kumar', asst_coordinator: '' }
+  { id: 'CL_ECE_2', name: 'ECE - II Year', department: 'Electronics and Communication Engineering', year_label: 'II', semester: 3, section: 'A', academic_year: '2026-2027', batch: '2025-2029', class_coordinator: 'S. Kumar', asst_coordinator: '' },
+  { id: 'CL_CSE_NO_AY', name: 'CSE - IV Year', department: 'Computer Science and Engineering', year_label: 'IV', semester: 7, section: 'A', academic_year: '', batch: '2023-2027', class_coordinator: '', asst_coordinator: '' }
 ];
 
 const SUBJECTS = [
@@ -128,6 +131,8 @@ let nextSubRowId = 1;
 const HEADERS = [];
 const HEADER_SUBJECTS = [];
 
+let mockMissingAyConfig = false;
+
 function handleQuery(sql, params = []) {
   const q = sql.replace(/\s+/g, ' ').trim();
 
@@ -153,9 +158,11 @@ function handleQuery(sql, params = []) {
     return [APPOINTMENTS.filter(a => deptSet.has(a.department) && a.is_active === 1)];
   }
   if (q.includes('FROM academic_years WHERE is_current = 1')) {
+    if (mockMissingAyConfig) return [[]];
     return [[{ id: 1, code: '2026-2027', is_current: 1 }]];
   }
   if (q.includes('SELECT code FROM academic_years')) {
+    if (mockMissingAyConfig) return [[]];
     return [[{ code: '2026-2027' }, { code: '2025-2026' }]];
   }
   if (q.includes('FROM assessment_cycles WHERE academic_year_id = ?')) {
@@ -356,7 +363,7 @@ async function run() {
 
     const cse3 = cseGet.body.classes.find(c => c.classId === 'CL_CSE_3');
     const pgCse = cseGet.body.classes.find(c => c.classId === 'CL_PG_CSE');
-    check(pgCse?.academicYear === '2026-2027', 'Active cycle academicYear overrides stale classes.academic_year');
+    check(pgCse?.academicYear === '2025-2026', 'Historical class academicYear (2025-2026) preserved when no override saved');
     check(cse3.selectionStatus === 'SELECTION_PENDING', 'Initial class status is SELECTION_PENDING');
     const eligibleIds = cse3.eligibleSubjects.map(s => s.id);
     check(eligibleIds.includes('SUB_CSE_T') && eligibleIds.includes('SUB_CSE_TCL'), 'Includes Theory & Theory-cum-Lab (even with Lab in name)');
@@ -387,6 +394,37 @@ async function run() {
       classId: 'CL_PG_CSE', academicYear: '2025-2026', semester: 1, selectedSubjectIds: ['SUB_PG_1']
     });
     check(histAySave.status === 200, 'Legitimate historical academicYear (2025-2026) allowed -> 200');
+
+    // Historical retrieval consistency across GET /hod-selection, /hod-summary, and /principal-summary
+    const histGetUnfiltered = await requestJson(port, 'GET', '/api/result-analysis/hod-selection', cseHodToken);
+    const histPgUnfiltered = histGetUnfiltered.body.classes.find(c => c.classId === 'CL_PG_CSE');
+    check(histPgUnfiltered?.academicYear === '2025-2026' && histPgUnfiltered?.selectionStatus === 'CONFIGURED',
+      'Unfiltered GET /hod-selection retrieves saved historical (2025-2026) selection');
+
+    const histGetFiltered = await requestJson(port, 'GET', '/api/result-analysis/hod-selection?academicYear=2025-2026', cseHodToken);
+    const histPgFiltered = histGetFiltered.body.classes.find(c => c.classId === 'CL_PG_CSE');
+    check(histPgFiltered?.selectionStatus === 'CONFIGURED' && histPgFiltered?.selectedSubjectCount === 1,
+      'Filtered GET /hod-selection?academicYear=2025-2026 retrieves historical selection');
+
+    const histPrin = await requestJson(port, 'GET', '/api/result-analysis/principal-summary?academicYear=2025-2026', prinToken);
+    const histHod = await requestJson(port, 'GET', '/api/result-analysis/hod-summary?academicYear=2025-2026', cseHodToken);
+    const histPrinPg = histPrin.body.classWise.find(c => c.classId === 'CL_PG_CSE');
+    const histHodPg = histHod.body.classWise.find(c => c.classId === 'CL_PG_CSE');
+    check(
+      histPrinPg?.selectionStatus === 'CONFIGURED' &&
+      histPrinPg?.ia1?.passed === 1 &&
+      histHodPg?.ia1?.passed === 1,
+      'Historical ?academicYear=2025-2026 aggregation consistent across Principal & HOD'
+    );
+
+    // Missing academic-year configuration must fail closed (503), never fail open
+    mockMissingAyConfig = true;
+    const missingAySave = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', cseHodToken, {
+      classId: 'CL_CSE_NO_AY', academicYear: '2099-2100', semester: 7, selectedSubjectIds: []
+    });
+    mockMissingAyConfig = false;
+    check(missingAySave.status === 503 && missingAySave.body.code === 'ACADEMIC_YEAR_CONFIG_UNAVAILABLE',
+      'Missing academic-year configuration fails closed (503) instead of failing open');
 
     // 3. Empty selection vs Selection Pending distinction
     const saveEmptySh = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', shHodToken, {
@@ -493,6 +531,31 @@ async function run() {
       'PrincipalDashboard removes legacy getContinuousAssessment fetch and conflicting avg-score chart');
     check(pdSource.includes('PG Student Strength') && pdSource.includes('pgStudentsCount'),
       'PrincipalDashboard preserves PG Student Strength card');
+
+    // 9. Direct unit tests for evaluateAssessmentFromExamMarks (AB/A absent handling without sentinel DB writes)
+    const unitSessionMap = new Map([['SUB_1', { id: 901 }]]);
+    const unitAttMap = new Map([
+      ['901::U1', '50.00'],
+      ['901::U2', '49.99'],
+      ['901::U3', '0'],
+      ['901::U4', 'AB'],
+      ['901::U5', 'a'],
+      ['901::U6', null],
+      ['901::U7', '']
+      // U8 missing row; SUB_2 missing session
+    ]);
+    const unitMetrics = evaluateAssessmentFromExamMarks({
+      studentIds: ['U1', 'U2', 'U3', 'U4', 'U5', 'U6', 'U7', 'U8'],
+      selectedSubjectIds: ['SUB_1', 'SUB_2'],
+      sessionBySubjectMap: unitSessionMap,
+      attendanceBySessionStudentMap: unitAttMap
+    });
+    check(
+      unitMetrics.passed === 1 && unitMetrics.failed === 2 && unitMetrics.appeared === 3 &&
+      unitMetrics.absent === 2 && unitMetrics.notEntered === 3 && unitMetrics.sessionNotCreated === 8 &&
+      unitMetrics.passPercentage === 33.33,
+      'Unit test: evaluateAssessmentFromExamMarks handles AB/a, 0, 49.99, 50, NULL, empty, missing row, and missing session'
+    );
 
     console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
   } finally {
