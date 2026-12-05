@@ -365,6 +365,34 @@ export const declarationsAPI = {
     get(`/declarations/status-summary?sessionLabel=${encodeURIComponent(sessionLabel)}&regulation=${encodeURIComponent(regulation)}`)
 };
 
+export const resultAnalysisAPI = {
+  getHodSelection: (params = {}) => {
+    const q = new URLSearchParams(
+      Object.entries(params).filter(([_, v]) => v !== undefined && v !== null && v !== '' && v !== 'all')
+    ).toString();
+    return get(`/result-analysis/hod-selection${q ? `?${q}` : ''}`);
+  },
+  saveHodSelection: (payload) => put('/result-analysis/hod-selection', payload),
+  getPrincipalSummary: (params = {}) => {
+    const q = new URLSearchParams(
+      Object.entries(params).filter(([_, v]) => v !== undefined && v !== null && v !== '' && v !== 'all')
+    ).toString();
+    return get(`/result-analysis/principal-summary${q ? `?${q}` : ''}`);
+  },
+  getHodSummary: (params = {}) => {
+    const q = new URLSearchParams(
+      Object.entries(params).filter(([_, v]) => v !== undefined && v !== null && v !== '' && v !== 'all')
+    ).toString();
+    return get(`/result-analysis/hod-summary${q ? `?${q}` : ''}`);
+  },
+  getClassInchargeSummary: (params = {}) => {
+    const q = new URLSearchParams(
+      Object.entries(params).filter(([_, v]) => v !== undefined && v !== null && v !== '' && v !== 'all')
+    ).toString();
+    return get(`/result-analysis/class-incharge-summary${q ? `?${q}` : ''}`);
+  }
+};
+
 // ─────────────────────────────────────────
 // STATS (Dashboard)
 // ─────────────────────────────────────────

@@ -530,7 +530,7 @@ router.get('/college', async (req, res) => {
 // Helper: Authoritative Continuous Assessment Subject Eligibility Filter
 // Strictly includes Theory and Theory Cum Lab (Theory-cum-Lab).
 // Strictly excludes Practical/Laboratory, Naan Mudhalvan, Skill Development Courses, Activities, and Project Work.
-const isEligibleTheorySubject = (sub) => {
+export const isEligibleTheorySubject = (sub) => {
   if (!sub) return false;
   const rawType = String(sub.type || '').trim().toLowerCase();
   const isTheoryType = rawType === 'theory' || rawType === 'theory cum lab' || rawType === 'theory-cum-lab';

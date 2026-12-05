@@ -10,6 +10,8 @@ import YearPerformanceChart from '../components/Dashboard/YearPerformanceChart';
 import RecentEntries from '../components/Dashboard/RecentEntries';
 import PrincipalDashboard from '../components/Dashboard/PrincipalDashboard';
 import AssessmentStatusCard from '../components/Dashboard/AssessmentStatusCard';
+import HodSubjectSelectionCard from '../components/Dashboard/HodSubjectSelectionCard';
+import ScopedResultAnalysisCard from '../components/Dashboard/ScopedResultAnalysisCard';
 import { statsAPI, marksAPI, settingsAPI, subjectsAPI, studentsAPI, classesAPI } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -1424,10 +1426,14 @@ export default function DashboardPage() {
 
       {/* HOD Department-Specific IA1 & IA2 Mark Entry Monitoring */}
       {user?.role === 'hod' && (
-        <AssessmentStatusCard 
-          role="hod"
-          department={user?.department}
-        />
+        <>
+          <AssessmentStatusCard
+            role="hod"
+            department={user?.department}
+          />
+          <HodSubjectSelectionCard />
+          <ScopedResultAnalysisCard mode="hod" />
+        </>
       )}
 
       {/* HOD Owning Department Postgraduate Programme Management (Strictly CSE, ECE, Civil, Mechanical Only) */}
@@ -1551,10 +1557,13 @@ export default function DashboardPage() {
 
       {/* Class In-charge Class-Restricted IA1 & IA2 Mark Entry Monitoring */}
       {user?.isClassCoordinator && (
-        <AssessmentStatusCard 
-          role="class_coordinator"
-          classId={coordinatedClass?.id}
-        />
+        <>
+          <AssessmentStatusCard
+            role="class_coordinator"
+            classId={coordinatedClass?.id}
+          />
+          <ScopedResultAnalysisCard mode="class_incharge" />
+        </>
       )}
 
       {/* Teaching Workload & Schedule Section */}

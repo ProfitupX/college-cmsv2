@@ -1,561 +1,444 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
-  Award, Users, CheckCircle2, XCircle, Building2, GraduationCap, ShieldAlert,
-  RefreshCw, FileSpreadsheet, ChevronRight
+  Award, CheckCircle2, Clock, RefreshCw, FileSpreadsheet, TrendingUp, AlertCircle
 } from 'lucide-react';
 import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend
 } from 'recharts';
-import { statsAPI, declarationsAPI } from '../../services/api';
+import { resultAnalysisAPI } from '../../services/api';
 
 const TABS = [
-  { id: 'overview', label: 'College Overview' },
-  { id: 'departments', label: 'Department Analysis (II–IV Yr)' },
-  { id: 'firstYear', label: 'First Year Analysis' },
-  { id: 'pg', label: 'PG Programmes' },
-  { id: 'declarations', label: 'HOD Declaration Status' }
+  { id: 'overview', label: 'College Overall' },
+  { id: 'departments', label: 'Department-wise' },
+  { id: 'years', label: 'Year-wise' },
+  { id: 'classes', label: 'Class / Section-wise' },
+  { id: 'hodStatus', label: 'HOD Selection Status' }
 ];
 
+function formatPct(val) {
+  return val !== null && val !== undefined ? `${val}%` : '—';
+}
+
+function formatDelta(val) {
+  if (val === null || val === undefined) return '—';
+  const sign = val > 0 ? '+' : '';
+  return `${sign}${val}%`;
+}
+
+function MetricBlock({ title, m, accent }) {
+  return (
+    <div style={{
+      border: '1px solid #e2e8f0',
+      borderRadius: '10px',
+      padding: '14px',
+      background: '#fff',
+      borderTop: `3px solid ${accent}`
+    }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+        <span style={{ fontWeight: 700, fontSize: '0.92rem', color: '#0f172a' }}>{title}</span>
+        <span style={{ fontWeight: 800, fontSize: '1.15rem', color: accent }}>
+          {formatPct(m?.passPercentage)}
+        </span>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', fontSize: '0.78rem' }}>
+        <div><span style={{ color: '#64748b' }}>Appeared:</span> <strong>{m?.appeared ?? 0}</strong></div>
+        <div><span style={{ color: '#047857' }}>Passed:</span> <strong>{m?.passed ?? 0}</strong></div>
+        <div><span style={{ color: '#b91c1c' }}>Failed:</span> <strong>{m?.failed ?? 0}</strong></div>
+        <div><span style={{ color: '#b45309' }}>Absent:</span> <strong>{m?.absent ?? 0}</strong></div>
+        <div><span style={{ color: '#475569' }}>Not Entered:</span> <strong>{m?.notEntered ?? 0}</strong></div>
+        <div><span style={{ color: '#64748b' }}>No Session:</span> <strong>{m?.sessionNotCreated ?? 0}</strong></div>
+      </div>
+      <div style={{ marginTop: '8px', fontSize: '0.73rem', color: '#64748b' }}>
+        Student-subject assessment records: <strong>{m?.totalSlots ?? 0}</strong>
+      </div>
+    </div>
+  );
+}
+
 export default function ExecutiveResultDashboard() {
-  const [sessionLabel, setSessionLabel] = useState('internal1');
+  const [academicYear, setAcademicYear] = useState('all');
   const [regulation, setRegulation] = useState('all');
   const [activeTab, setActiveTab] = useState('overview');
-  const [analysis, setAnalysis] = useState(null);
-  const [declStatus, setDeclStatus] = useState(null);
-  const [studentStrength, setStudentStrength] = useState(null);
-  const [selectedDept, setSelectedDept] = useState(null);
+  const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const loadAll = async () => {
+  const loadSummary = async () => {
     setLoading(true);
     setError('');
     try {
-      const [pubRes, statusRes, strengthRes] = await Promise.all([
-        statsAPI.getPublishedAnalysis(sessionLabel, regulation),
-        declarationsAPI.getStatusSummary(sessionLabel, regulation),
-        statsAPI.getStudentStrength()
-      ]);
-      setAnalysis(pubRes);
-      setDeclStatus(statusRes);
-      setStudentStrength(strengthRes);
+      const res = await resultAnalysisAPI.getPrincipalSummary({
+        academicYear,
+        regulation
+      });
+      setSummary(res);
     } catch (err) {
-      setError(err.message || 'Failed to load published result analysis.');
+      setError(err?.message || 'Failed to load IA1 & IA2 result analysis.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadAll();
-  }, [sessionLabel, regulation]);
+    loadSummary();
+  }, [academicYear, regulation]);
 
-  const summary = analysis?.summary || {};
-  const college = summary.collegeOverall || {};
-  const ug = summary.ugWithoutFirstYear || {};
-  const fy = summary.firstYear || {};
-  const pg = summary.pg || {};
+  const college = summary?.collegeOverall || {};
+  const ia1 = college.ia1 || {};
+  const ia2 = college.ia2 || {};
+  const comp = college.comparison || {};
 
   const deptChartData = useMemo(() => {
-    const list = (analysis?.departments || []).map(d => ({
-      name: d.department.replace('Computer Science and Engineering', 'CSE').replace('Information Technology', 'IT').replace('Artificial Intelligence and Data Science', 'AI&DS').replace('Electronics and Communication Engineering', 'ECE').replace('Electrical and Electronics Engineering', 'EEE').replace('Mechanical Engineering', 'Mech').replace('Civil Engineering', 'Civil'),
-      passPct: d.passPercentage ?? 0,
-      published: d.subjectCount || 0
+    return (summary?.departmentWise || []).map(d => ({
+      name: d.department
+        .replace('Computer Science and Engineering', 'CSE')
+        .replace('Information Technology', 'IT')
+        .replace('Artificial Intelligence and Data Science', 'AI&DS')
+        .replace('Electronics and Communication Engineering', 'ECE')
+        .replace('Electrical and Electronics Engineering', 'EEE')
+        .replace('Mechanical Engineering', 'Mech')
+        .replace('Civil Engineering', 'Civil')
+        .replace('Science and Humanities', 'S&H'),
+      IA1: d.ia1?.passPercentage ?? 0,
+      IA2: d.ia2?.passPercentage ?? 0
     }));
-    if (fy.subjectCount > 0) {
-      list.unshift({ name: 'First Year', passPct: fy.passPercentage ?? 0, published: fy.subjectCount });
-    }
-    return list;
-  }, [analysis, fy]);
+  }, [summary]);
 
-  const exportPublishedCSV = () => {
-    const rows = analysis?.publishedSubjects || [];
-    if (rows.length === 0) return;
-    const header = 'Subject Code,Subject Name,Class,Department,Unit,Year,Regulation,Assessment,Enrolled,Appeared,Absent,Passed,Failed,Pass %,Status,Version\n';
+  const exportAggregateCSV = () => {
+    const rows = summary?.classWise || [];
+    if (!rows.length) return;
+    const header = [
+      'Class', 'Department', 'Programme', 'Year', 'Semester', 'Academic Year', 'Regulation',
+      'Selection Status', 'Selected Subjects', 'Enrolled Students',
+      'IA1 Appeared', 'IA1 Passed', 'IA1 Failed', 'IA1 Absent', 'IA1 Not Entered', 'IA1 Session Not Created', 'IA1 Pass %',
+      'IA2 Appeared', 'IA2 Passed', 'IA2 Failed', 'IA2 Absent', 'IA2 Not Entered', 'IA2 Session Not Created', 'IA2 Pass %',
+      'Pass % Delta (IA2 - IA1)'
+    ].join(',') + '\n';
+
     const body = rows.map(r => [
-      `"${r.subjectCode || ''}"`,
-      `"${(r.subjectName || '').replace(/"/g, '""')}"`,
-      `"${r.className || ''}"`,
-      `"${r.department || ''}"`,
-      `"${r.owningUnit || ''}"`,
-      `"${r.yearLabel || ''}"`,
-      `"R${r.regulation || ''}"`,
-      `"${sessionLabel === 'internal1' ? 'IA1' : 'IA2'}"`,
-      r.enrolledCount ?? 0,
-      r.appearedCount ?? 0,
-      r.absentCount ?? 0,
-      r.passedCount ?? 0,
-      r.failedCount ?? 0,
-      r.passPercentage !== null && r.passPercentage !== undefined ? `${r.passPercentage}%` : 'N/A',
-      `"${r.redeclarationPending ? 'Re-declaration Pending' : 'Published'}"`,
-      `v${r.snapshotVersion || 1}`
+      `"${r.className}"`,
+      `"${r.department}"`,
+      `"${r.programme}"`,
+      `"${r.yearLabel}"`,
+      r.semester,
+      `"${r.academicYear}"`,
+      `"R${r.regulation}"`,
+      `"${r.selectionStatus}"`,
+      r.selectedSubjectCount ?? 0,
+      r.enrolledStudents ?? 0,
+      r.ia1?.appeared ?? 0,
+      r.ia1?.passed ?? 0,
+      r.ia1?.failed ?? 0,
+      r.ia1?.absent ?? 0,
+      r.ia1?.notEntered ?? 0,
+      r.ia1?.sessionNotCreated ?? 0,
+      r.ia1?.passPercentage !== null && r.ia1?.passPercentage !== undefined ? `${r.ia1.passPercentage}%` : 'N/A',
+      r.ia2?.appeared ?? 0,
+      r.ia2?.passed ?? 0,
+      r.ia2?.failed ?? 0,
+      r.ia2?.absent ?? 0,
+      r.ia2?.notEntered ?? 0,
+      r.ia2?.sessionNotCreated ?? 0,
+      r.ia2?.passPercentage !== null && r.ia2?.passPercentage !== undefined ? `${r.ia2.passPercentage}%` : 'N/A',
+      r.comparison?.passPctDelta !== null && r.comparison?.passPctDelta !== undefined ? `${r.comparison.passPctDelta}%` : 'N/A'
     ].join(',')).join('\n');
+
     const blob = new Blob([header + body], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `MarkHub_Published_Results_${sessionLabel}_R${regulation}.csv`;
+    a.download = `MarkHub_IA1_IA2_Aggregate_Analysis_R${regulation}.csv`;
     a.click();
   };
 
-  const ugStudentsCount = studentStrength?.ugStudents ?? 0;
-  const firstYearStudentsCount = studentStrength?.firstYearStudents ?? 0;
-  const pgStudentsCount = studentStrength?.pgStudents ?? 0;
-  const overallStudentsCount = studentStrength?.overallStudents ?? (ugStudentsCount + firstYearStudentsCount + pgStudentsCount);
-
-  const kpiCards = [
-    { label: 'UG Students', sub: 'II, III and IV Years', value: ugStudentsCount, icon: Building2, color: '#2563EB' },
-    { label: 'First Year Students', sub: 'I Year UG', value: firstYearStudentsCount, icon: GraduationCap, color: '#0D9488' },
-    { label: 'PG Students', sub: 'All Valid PG Programmes', value: pgStudentsCount, icon: Award, color: '#7C3AED' },
-    { label: 'Overall Students', sub: 'UG + First Year + PG', value: overallStudentsCount, icon: Users, color: '#800000' }
-  ];
-
   return (
-    <div style={{ marginBottom: '24px' }}>
-      {/* Header & Assessment/Regulation Controls */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '16px', padding: '16px 20px', background: 'var(--surface)', borderRadius: '14px', border: '1px solid var(--border-solid)' }}>
+    <div style={{
+      background: 'var(--surface-card, #fff)',
+      border: '1px solid var(--border-color, #e2e8f0)',
+      borderRadius: '14px',
+      padding: '20px',
+      marginBottom: '20px',
+      boxShadow: '0 2px 12px rgba(15, 23, 42, 0.05)'
+    }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px', marginBottom: '14px' }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: '1.3rem', fontWeight: 800 }}>College Result Analysis Dashboard</h2>
-          <p style={{ margin: '2px 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-            Showing HOD-approved &amp; published subjects only · Pass threshold: &ge; 50 marks
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '1.1rem', fontWeight: 800, color: '#0f172a' }}>
+            <Award size={20} color="#2563eb" />
+            <span>IA1 &amp; IA2 Result Analysis (HOD-Selected Theory Subjects)</span>
+          </div>
+          <p style={{ margin: '4px 0 0', fontSize: '0.82rem', color: '#475569' }}>
+            Uses strictly <code>internal_exam_mark</code> (&ge; {summary?.passThreshold ?? 50} PASS) across identical HOD-selected subjects for IA1 &amp; IA2. Counts represent <strong>student-subject assessment records</strong> (Enrolled &times; Selected Subjects); Pass % = Passed / Appeared &times; 100.
           </p>
         </div>
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-          <div style={{ display: 'inline-flex', borderRadius: '8px', overflow: 'hidden', border: '1px solid var(--border-solid)' }}>
-            {['internal1', 'internal2'].map(m => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setSessionLabel(m)}
-                style={{
-                  padding: '7px 14px', border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: '0.82rem',
-                  background: sessionLabel === m ? '#800000' : 'var(--bg)',
-                  color: sessionLabel === m ? '#fff' : 'var(--text-primary)'
-                }}
-              >
-                {m === 'internal1' ? 'IA1' : 'IA2'}
-              </button>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <select
+            value={academicYear}
+            onChange={e => setAcademicYear(e.target.value)}
+            style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.82rem' }}
+          >
+            <option value="all">All Academic Years</option>
+            {(summary?.availableAcademicYears || []).map(ay => (
+              <option key={ay} value={ay}>{ay}</option>
             ))}
-          </div>
+          </select>
+
           <select
             value={regulation}
             onChange={e => setRegulation(e.target.value)}
-            style={{ padding: '7px 12px', borderRadius: '8px', border: '1px solid var(--border-solid)', fontWeight: 600, fontSize: '0.82rem' }}
+            style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.82rem' }}
           >
-            <option value="all">All Regulations (R-2021 &amp; R-2025)</option>
-            <option value="2021">Anna Univ R-2021</option>
-            <option value="2025">Anna Univ R-2025</option>
+            <option value="all">All Regulations</option>
+            <option value="2021">Regulation 2021</option>
+            <option value="2025">Regulation 2025</option>
           </select>
-          <button type="button" onClick={exportPublishedCSV} disabled={!analysis?.publishedSubjects?.length} style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '7px 12px', borderRadius: '8px', border: '1px solid var(--border-solid)', background: 'var(--bg)', cursor: 'pointer', fontSize: '0.82rem', fontWeight: 600 }}>
-            <FileSpreadsheet size={14} color="#059669" /> Export CSV
-          </button>
-          <button type="button" onClick={loadAll} style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '7px 12px', borderRadius: '8px', border: '1px solid var(--border-solid)', background: 'var(--bg)', cursor: 'pointer', fontSize: '0.82rem', fontWeight: 600 }}>
-            <RefreshCw size={14} /> Refresh
-          </button>
-        </div>
-      </div>
 
-      {/* Re-declaration Pending Alert */}
-      {(college.redeclarationPendingCount || 0) > 0 && (
-        <div style={{ marginBottom: '14px', padding: '10px 16px', borderRadius: '10px', background: '#FEF3C7', color: '#92400E', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', fontWeight: 600 }}>
-          <ShieldAlert size={16} />
-          <span>{college.redeclarationPendingCount} published subject(s) have modified/unlocked marks and are awaiting HOD re-declaration. Last approved snapshots remain displayed.</span>
-        </div>
-      )}
-
-      {/* KPI Grid (4 Student Strength Cards) */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '12px', marginBottom: '18px' }}>
-        {kpiCards.map(card => {
-          const Icon = card.icon;
-          return (
-            <div key={card.label} style={{ background: 'var(--surface)', borderRadius: '12px', padding: '16px 18px', border: '1px solid var(--border-solid)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-secondary)' }}>{card.label}</span>
-                <Icon size={18} color={card.color} />
-              </div>
-              <div style={{ fontSize: '1.55rem', fontWeight: 800, color: 'var(--text-primary)' }}>{card.value}</div>
-              {card.sub && (
-                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '3px', fontWeight: 500 }}>{card.sub}</div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Navigation Tabs */}
-      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '14px' }}>
-        {TABS.map(tab => (
           <button
-            key={tab.id}
             type="button"
-            onClick={() => { setActiveTab(tab.id); setSelectedDept(null); }}
+            onClick={exportAggregateCSV}
+            disabled={!summary?.classWise?.length}
             style={{
-              padding: '8px 14px', borderRadius: '8px', border: '1px solid var(--border-solid)', cursor: 'pointer',
-              fontWeight: 700, fontSize: '0.82rem',
-              background: activeTab === tab.id ? '#800000' : 'var(--surface)',
-              color: activeTab === tab.id ? '#fff' : 'var(--text-primary)'
+              display: 'inline-flex', alignItems: 'center', gap: '6px',
+              padding: '6px 12px', borderRadius: '8px', border: '1px solid #cbd5e1',
+              background: '#fff', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer'
             }}
           >
-            {tab.label}
+            <FileSpreadsheet size={14} />
+            Export Aggregate CSV
+          </button>
+
+          <button
+            type="button"
+            onClick={loadSummary}
+            disabled={loading}
+            style={{
+              display: 'inline-flex', alignItems: 'center', gap: '6px',
+              padding: '6px 12px', borderRadius: '8px', border: '1px solid #cbd5e1',
+              background: '#fff', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer'
+            }}
+          >
+            <RefreshCw size={14} />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', borderBottom: '1px solid #e2e8f0', paddingBottom: '10px', marginBottom: '16px' }}>
+        {TABS.map(t => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setActiveTab(t.id)}
+            style={{
+              padding: '7px 14px',
+              borderRadius: '8px',
+              border: 'none',
+              fontSize: '0.82rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+              background: activeTab === t.id ? '#2563eb' : '#f1f5f9',
+              color: activeTab === t.id ? '#fff' : '#334155'
+            }}
+          >
+            {t.label}
           </button>
         ))}
       </div>
 
-      {error && <div style={{ padding: '12px', background: '#FEE2E2', color: '#991B1B', borderRadius: '8px', marginBottom: '12px' }}>{error}</div>}
+      {error && (
+        <div style={{ padding: '10px 14px', borderRadius: '8px', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.85rem' }}>
+          <AlertCircle size={16} />
+          <span>{error}</span>
+        </div>
+      )}
 
       {loading ? (
-        <div style={{ padding: '32px', textAlign: 'center', background: 'var(--surface)', borderRadius: '12px', border: '1px solid var(--border-solid)' }}>
-          Loading published results...
+        <div style={{ padding: '24px', textAlign: 'center', color: '#64748b', fontSize: '0.88rem' }}>
+          Loading IA1 &amp; IA2 aggregate result analysis...
         </div>
       ) : (
-        <div style={{ background: 'var(--surface)', borderRadius: '12px', border: '1px solid var(--border-solid)', padding: '18px' }}>
-          {activeTab === 'overview' && (() => {
-            const deptsList = analysis?.departments || [];
-            const fyList = analysis?.firstYearAnalysis?.classes || [];
-            const pgList = analysis?.pgAnalysis || [];
-            const ugNoFy = summary.ugWithoutFirstYear || {};
-            const ugComb = summary.ugCombined || {};
-            const pgSum = summary.pg || {};
-            const colSum = summary.collegeOverall || {};
-
-            const ugRegistered = deptsList.reduce((s, d) => s + (Number(d.registered) || 0), 0);
-            const fyRegistered = fyList.reduce((s, c) => s + (Number(c.registered) || 0), 0);
-            const pgRegistered = pgList.reduce((s, p) => s + (Number(p.enrolled > 0 ? p.enrolled : p.classStrength) || 0), 0);
-            const cellStyle = { padding: '8px 10px', border: '1px solid var(--border-solid)', fontSize: '0.82rem' };
-            const thStyle = { ...cellStyle, background: '#800000', color: '#fff', fontWeight: 700, textAlign: 'center' };
-            const sumRowStyle = { background: '#F0F3F8', fontWeight: 700 };
-
-            return (
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                  <thead>
-                    <tr>
-                      <th style={{ ...thStyle, textAlign: 'left' }}>Department / Programme</th>
-                      <th style={thStyle}>Year</th>
-                      <th style={thStyle}>Registered</th>
-                      <th style={thStyle}>Result Received</th>
-                      <th style={thStyle}>Passed</th>
-                      <th style={thStyle}>Percentage</th>
-                      <th style={thStyle}>Percentage (Overall)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {/* A. Department-wise UG (II, III, IV Year) */}
-                    {deptsList.map((dept) => {
-                      const yrs = dept.years || [];
-                      return yrs.map((yr, idx) => (
-                        <tr key={`${dept.department}-${yr.year}`}>
-                          {idx === 0 && (
-                            <td rowSpan={yrs.length} style={{ ...cellStyle, fontWeight: 700, verticalAlign: 'middle' }}>
-                              {dept.department}
-                            </td>
-                          )}
-                          <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 600 }}>{yr.year}</td>
-                          <td style={{ ...cellStyle, textAlign: 'center' }}>{yr.registered ?? yr.enrolled ?? 0}</td>
-                          <td style={{ ...cellStyle, textAlign: 'center' }}>{yr.appeared ?? 0}</td>
-                          <td style={{ ...cellStyle, textAlign: 'center', color: '#059669', fontWeight: 600 }}>{yr.subjectCount > 0 ? yr.passed : '—'}</td>
-                          <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 600 }}>
-                            {yr.subjectCount > 0 && yr.passPercentage !== null ? `${yr.passPercentage}%` : 'Session Not Started'}
-                          </td>
-                          {idx === 0 && (
-                            <td rowSpan={yrs.length} style={{ ...cellStyle, textAlign: 'center', fontWeight: 800, verticalAlign: 'middle' }}>
-                              {dept.subjectCount > 0 && dept.passPercentage !== null ? `${dept.passPercentage}%` : '—'}
-                            </td>
-                          )}
-                        </tr>
-                      ));
-                    })}
-
-                    {/* B. Pass Percentage Without First Year */}
-                    <tr style={sumRowStyle}>
-                      <td colSpan={2} style={cellStyle}>Pass Percentage Without First Year (Years II, III, IV)</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{ugNoFy.enrolled > 0 ? ugNoFy.enrolled : ugRegistered}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{ugNoFy.appeared ?? 0}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{ugNoFy.passed ?? 0}</td>
-                      <td colSpan={2} style={{ ...cellStyle, textAlign: 'center' }}>
-                        {ugNoFy.passPercentage !== null && ugNoFy.passPercentage !== undefined ? `${ugNoFy.passPercentage}%` : 'Awaiting Publication'}
-                      </td>
-                    </tr>
-
-                    {/* C. First Year UG (Separate, Class/Section-wise) */}
-                    {fyList.map((c, idx) => (
-                      <tr key={c.classId}>
-                        {idx === 0 && (
-                          <td rowSpan={fyList.length} style={{ ...cellStyle, fontWeight: 700, verticalAlign: 'middle' }}>
-                            Science and Humanities (First Year UG)
-                          </td>
-                        )}
-                        <td style={{ ...cellStyle, textAlign: 'left', fontWeight: 600 }}>{c.className}</td>
-                        <td style={{ ...cellStyle, textAlign: 'center' }}>{c.registered ?? c.enrolled ?? 0}</td>
-                        <td style={{ ...cellStyle, textAlign: 'center' }}>{c.appeared ?? 0}</td>
-                        <td style={{ ...cellStyle, textAlign: 'center', color: '#059669', fontWeight: 600 }}>{c.subjectCount > 0 ? c.passed : '—'}</td>
-                        <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 600 }}>
-                          {c.subjectCount > 0 && c.passPercentage !== null ? `${c.passPercentage}%` : 'Session Not Started'}
-                        </td>
-                        {idx === 0 && (
-                          <td rowSpan={fyList.length} style={{ ...cellStyle, textAlign: 'center', fontWeight: 800, verticalAlign: 'middle' }}>
-                            {fy.subjectCount > 0 && fy.passPercentage !== null ? `${fy.passPercentage}%` : '—'}
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-
-                    {/* D. Pass Percentage for First Year */}
-                    <tr style={sumRowStyle}>
-                      <td colSpan={2} style={cellStyle}>Pass Percentage for First Year</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{fy.enrolled > 0 ? fy.enrolled : fyRegistered}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{fy.appeared ?? 0}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{fy.passed ?? 0}</td>
-                      <td colSpan={2} style={{ ...cellStyle, textAlign: 'center' }}>
-                        {fy.passPercentage !== null && fy.passPercentage !== undefined ? `${fy.passPercentage}%` : 'Awaiting Publication'}
-                      </td>
-                    </tr>
-
-                    {/* E. UG Overall Pass */}
-                    <tr style={{ background: '#E8EEF7', fontWeight: 800 }}>
-                      <td colSpan={2} style={cellStyle}>UG Overall Pass (First Year + Years II, III, IV)</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{ugComb.enrolled > 0 ? ugComb.enrolled : (ugRegistered + fyRegistered)}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{ugComb.appeared ?? 0}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{ugComb.passed ?? 0}</td>
-                      <td colSpan={2} style={{ ...cellStyle, textAlign: 'center' }}>
-                        {ugComb.passPercentage !== null && ugComb.passPercentage !== undefined ? `${ugComb.passPercentage}%` : 'Awaiting Publication'}
-                      </td>
-                    </tr>
-
-                    {/* F. PG Programme-wise Analysis (All 4 M.E. Programmes, Year I & Year II) */}
-                    {pgList.map((prog) => {
-                      const yrs = prog.years || [];
-                      return yrs.map((yr, idx) => (
-                        <tr key={`${prog.programmeCode}-${yr.yearLabel}`}>
-                          {idx === 0 && (
-                            <td rowSpan={yrs.length} style={{ ...cellStyle, fontWeight: 700, verticalAlign: 'middle' }}>
-                              <div>{prog.programmeName}</div>
-                              <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', fontWeight: 500 }}>
-                                {prog.parentDepartment} · R{prog.regulation || '2025'}
-                              </div>
-                            </td>
-                          )}
-                          <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 600 }}>Year {yr.yearLabel} (Sem {yr.semester})</td>
-                          <td style={{ ...cellStyle, textAlign: 'center' }}>{yr.enrolled > 0 ? yr.enrolled : yr.classStrength}</td>
-                          <td style={{ ...cellStyle, textAlign: 'center' }}>{yr.appeared ?? 0}</td>
-                          <td style={{ ...cellStyle, textAlign: 'center', color: '#059669', fontWeight: 600 }}>{yr.subjectCount > 0 ? yr.passed : '—'}</td>
-                          <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 600 }}>
-                            {yr.subjectCount > 0 && yr.passPercentage !== null ? `${yr.passPercentage}%` : yr.status}
-                          </td>
-                          {idx === 0 && (
-                            <td rowSpan={yrs.length} style={{ ...cellStyle, textAlign: 'center', fontWeight: 800, verticalAlign: 'middle' }}>
-                              {prog.subjectCount > 0 && prog.passPercentage !== null ? `${prog.passPercentage}%` : prog.status}
-                            </td>
-                          )}
-                        </tr>
-                      ));
-                    })}
-
-                    {/* G. PG Overall Pass */}
-                    <tr style={sumRowStyle}>
-                      <td colSpan={2} style={cellStyle}>PG Overall Pass</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{pgSum.enrolled > 0 ? pgSum.enrolled : pgRegistered}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{pgSum.appeared ?? 0}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{pgSum.passed ?? 0}</td>
-                      <td colSpan={2} style={{ ...cellStyle, textAlign: 'center' }}>
-                        {pgSum.passPercentage !== null && pgSum.passPercentage !== undefined ? `${pgSum.passPercentage}%` : 'Awaiting Publication'}
-                      </td>
-                    </tr>
-
-                    {/* H. College Overall Pass */}
-                    <tr style={{ background: '#E1EBFA', fontWeight: 800, color: '#800000' }}>
-                      <td colSpan={2} style={cellStyle}>College Overall Pass (UG + PG)</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{colSum.enrolled > 0 ? colSum.enrolled : (ugRegistered + fyRegistered + pgRegistered)}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{colSum.appeared ?? 0}</td>
-                      <td style={{ ...cellStyle, textAlign: 'center' }}>{colSum.passed ?? 0}</td>
-                      <td colSpan={2} style={{ ...cellStyle, textAlign: 'center' }}>
-                        {colSum.passPercentage !== null && colSum.passPercentage !== undefined ? `${colSum.passPercentage}%` : 'Awaiting Publication'}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
+        <>
+          {activeTab === 'overview' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', fontSize: '0.82rem' }}>
+                <span style={{ padding: '5px 12px', borderRadius: '999px', background: '#f1f5f9', fontWeight: 700 }}>
+                  Total Classes: {college.totalClasses ?? 0}
+                </span>
+                <span style={{ padding: '5px 12px', borderRadius: '999px', background: '#ecfdf5', color: '#047857', fontWeight: 700 }}>
+                  Configured: {college.configuredClasses ?? 0}
+                </span>
+                <span style={{ padding: '5px 12px', borderRadius: '999px', background: '#fffbeb', color: '#b45309', fontWeight: 700 }}>
+                  Selection Pending: {college.selectionPendingClasses ?? 0}
+                </span>
+                <span style={{ padding: '5px 12px', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <TrendingUp size={13} /> IA2 vs IA1: {formatDelta(comp.passPctDelta)}
+                </span>
               </div>
-            );
-          })()}
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '14px' }}>
+                <MetricBlock title="Internal Assessment 1 (IA1)" m={ia1} accent="#2563eb" />
+                <MetricBlock title="Internal Assessment 2 (IA2)" m={ia2} accent="#059669" />
+              </div>
+
+              {deptChartData.length > 0 && (
+                <div style={{ height: '260px', width: '100%', marginTop: '6px' }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={deptChartData} margin={{ top: 10, right: 16, left: 0, bottom: 5 }}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                      <XAxis dataKey="name" tick={{ fontSize: 12 }} />
+                      <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 12 }} />
+                      <Tooltip />
+                      <Legend />
+                      <Bar dataKey="IA1" fill="#2563eb" radius={[4, 4, 0, 0]} />
+                      <Bar dataKey="IA2" fill="#059669" radius={[4, 4, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+          )}
 
           {activeTab === 'departments' && (
-            <div>
-              <h3 style={{ marginTop: 0, fontSize: '1rem', fontWeight: 800 }}>UG Department-Wise Analysis (II, III &amp; IV Year Only)</h3>
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.83rem' }}>
-                  <thead>
-                    <tr style={{ background: 'var(--bg)', borderBottom: '2px solid var(--border-solid)', textAlign: 'left' }}>
-                      <th style={{ padding: '10px' }}>Department</th>
-                      <th style={{ padding: '10px' }}>Published</th>
-                      <th style={{ padding: '10px' }}>Enrolled</th>
-                      <th style={{ padding: '10px' }}>Appeared</th>
-                      <th style={{ padding: '10px' }}>Passed</th>
-                      <th style={{ padding: '10px' }}>Failed</th>
-                      <th style={{ padding: '10px' }}>Pass %</th>
-                      <th style={{ padding: '10px' }}>Drill-Down</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(analysis?.departments || []).map(d => (
-                      <tr key={d.department} style={{ borderBottom: '1px solid var(--border-solid)' }}>
-                        <td style={{ padding: '10px', fontWeight: 700 }}>{d.department}</td>
-                        <td style={{ padding: '10px' }}>{d.subjectCount}</td>
-                        <td style={{ padding: '10px' }}>{d.enrolled}</td>
-                        <td style={{ padding: '10px' }}>{d.appeared}</td>
-                        <td style={{ padding: '10px', color: '#059669', fontWeight: 600 }}>{d.passed}</td>
-                        <td style={{ padding: '10px', color: '#DC2626', fontWeight: 600 }}>{d.failed}</td>
-                        <td style={{ padding: '10px', fontWeight: 700 }}>{d.passPercentage !== null ? `${d.passPercentage}%` : 'Awaiting'}</td>
-                        <td style={{ padding: '10px' }}>
-                          <button type="button" onClick={() => setSelectedDept(d)} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 10px', borderRadius: '6px', border: '1px solid var(--border-solid)', background: 'var(--bg)', cursor: 'pointer', fontSize: '0.78rem' }}>
-                            Inspect <ChevronRight size={13} />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              {selectedDept && (
-                <div style={{ marginTop: '16px', padding: '14px', background: 'var(--bg)', borderRadius: '10px' }}>
-                  <h4 style={{ margin: '0 0 8px' }}>{selectedDept.department} — Year &amp; Subject Breakdown</h4>
-                  <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '10px' }}>
-                    {selectedDept.years.map(y => (
-                      <div key={y.year} style={{ padding: '8px 12px', background: 'var(--surface)', borderRadius: '8px', border: '1px solid var(--border-solid)', fontSize: '0.8rem' }}>
-                        <strong>Year {y.year}:</strong> {y.passPercentage !== null ? `${y.passPercentage}%` : 'Awaiting'} ({y.passed}/{y.enrolled})
-                      </div>
-                    ))}
-                  </div>
-                  {selectedDept.subjects.length === 0 ? <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>No published subjects.</p> : (
-                    <ul style={{ fontSize: '0.82rem', margin: 0, paddingLeft: '18px' }}>
-                      {selectedDept.subjects.map(s => (
-                        <li key={`${s.subjectId}-${s.classId}`}>
-                          <strong>{s.subjectCode}</strong> ({s.className}, Yr {s.yearLabel}, R{s.regulation}): {s.passedCount}/{s.enrolledCount} ({s.passPercentage}%)
-                          {s.redeclarationPending && <span style={{ color: '#B45309', marginLeft: '6px', fontWeight: 700 }}>[Re-declaration Pending]</span>}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeTab === 'firstYear' && (
-            <div>
-              <h3 style={{ marginTop: 0, fontSize: '1rem', fontWeight: 800 }}>First Year Result Analysis (Class &amp; Section-Wise)</h3>
-              {(analysis?.firstYearAnalysis?.classes || []).length === 0 ? (
-                <p style={{ color: 'var(--text-muted)' }}>No First Year subjects published yet.</p>
-              ) : (
-                <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.83rem' }}>
-                    <thead>
-                      <tr style={{ background: 'var(--bg)', borderBottom: '2px solid var(--border-solid)', textAlign: 'left' }}>
-                        <th style={{ padding: '10px' }}>Class / Programme</th>
-                        <th style={{ padding: '10px' }}>Department</th>
-                        <th style={{ padding: '10px' }}>Regulation</th>
-                        <th style={{ padding: '10px' }}>Year</th>
-                        <th style={{ padding: '10px' }}>Semester</th>
-                        <th style={{ padding: '10px' }}>Overall Count</th>
-                        <th style={{ padding: '10px' }}>Pass Count</th>
-                        <th style={{ padding: '10px' }}>Fail Count</th>
-                        <th style={{ padding: '10px' }}>Pass Percentage</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {analysis.firstYearAnalysis.classes.map(c => (
-                        <tr key={c.classId} style={{ borderBottom: '1px solid var(--border-solid)' }}>
-                          <td style={{ padding: '10px', fontWeight: 700 }}>{c.className}</td>
-                          <td style={{ padding: '10px' }}>{c.department || 'Science and Humanities'}</td>
-                          <td style={{ padding: '10px' }}>R{c.subjects?.[0]?.regulation || (regulation === 'all' ? '2025' : regulation)}</td>
-                          <td style={{ padding: '10px' }}>I</td>
-                          <td style={{ padding: '10px' }}>Sem {c.subjects?.[0]?.semester || 1}</td>
-                          <td style={{ padding: '10px', fontWeight: 600 }}>{c.enrolled}</td>
-                          <td style={{ padding: '10px', color: '#059669', fontWeight: 600 }}>{c.passed}</td>
-                          <td style={{ padding: '10px', color: '#DC2626', fontWeight: 600 }}>{c.failed}</td>
-                          <td style={{ padding: '10px', fontWeight: 700 }}>{c.passPercentage !== null ? `${c.passPercentage}%` : 'Session Not Started'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeTab === 'pg' && (
-            <div>
-              <h3 style={{ marginTop: 0, fontSize: '1rem', fontWeight: 800 }}>Postgraduate Programmes (Anna University M.E. Regulation 2025)</h3>
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.83rem' }}>
-                  <thead>
-                    <tr style={{ background: 'var(--bg)', borderBottom: '2px solid var(--border-solid)', textAlign: 'left' }}>
-                      <th style={{ padding: '10px' }}>PG Programme</th>
-                      <th style={{ padding: '10px' }}>Department</th>
-                      <th style={{ padding: '10px' }}>Regulation</th>
-                      <th style={{ padding: '10px' }}>Year</th>
-                      <th style={{ padding: '10px' }}>Semester</th>
-                      <th style={{ padding: '10px' }}>Overall Count</th>
-                      <th style={{ padding: '10px' }}>Pass Count</th>
-                      <th style={{ padding: '10px' }}>Fail Count</th>
-                      <th style={{ padding: '10px' }}>Pass Percentage / Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(analysis?.pgAnalysis || []).flatMap(p =>
-                      (p.years || []).map(y => (
-                        <tr key={`${p.programmeCode}-${y.yearLabel}`} style={{ borderBottom: '1px solid var(--border-solid)' }}>
-                          <td style={{ padding: '10px', fontWeight: 700 }}>{p.programmeName}</td>
-                          <td style={{ padding: '10px' }}>{p.parentDepartment}</td>
-                          <td style={{ padding: '10px' }}>R{p.regulation || '2025'}</td>
-                          <td style={{ padding: '10px', fontWeight: 600 }}>Year {y.yearLabel}</td>
-                          <td style={{ padding: '10px' }}>Sem {y.semester}</td>
-                          <td style={{ padding: '10px', fontWeight: 600 }}>{y.enrolled > 0 ? y.enrolled : y.classStrength}</td>
-                          <td style={{ padding: '10px', color: '#059669', fontWeight: 600 }}>{y.subjectCount > 0 ? y.passed : '—'}</td>
-                          <td style={{ padding: '10px', color: '#DC2626', fontWeight: 600 }}>{y.subjectCount > 0 ? y.failed : '—'}</td>
-                          <td style={{ padding: '10px', fontWeight: 700 }}>
-                            {y.subjectCount > 0 && y.passPercentage !== null
-                              ? `${y.passPercentage}%${y.redeclarationPendingCount > 0 ? ' (Re-declaration Pending)' : ''}`
-                              : y.status}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {activeTab === 'declarations' && (
-            <div>
-              <h3 style={{ marginTop: 0, fontSize: '1rem', fontWeight: 800 }}>HOD Result Declaration Status</h3>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.83rem' }}>
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
                 <thead>
-                  <tr style={{ background: 'var(--bg)', borderBottom: '2px solid var(--border-solid)', textAlign: 'left' }}>
+                  <tr style={{ background: '#f8fafc', textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
                     <th style={{ padding: '10px' }}>Department</th>
-                    <th style={{ padding: '10px' }}>Eligible Subjects</th>
-                    <th style={{ padding: '10px' }}>Published</th>
-                    <th style={{ padding: '10px' }}>Pending</th>
-                    <th style={{ padding: '10px' }}>Re-declaration Pending</th>
-                    <th style={{ padding: '10px' }}>Completion</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>Configured / Total</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>IA1 Appeared / Passed</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>IA1 Pass %</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>IA2 Appeared / Passed</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>IA2 Pass %</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>Delta</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(declStatus?.departments || []).map(d => (
-                    <tr key={d.department} style={{ borderBottom: '1px solid var(--border-solid)' }}>
+                  {(summary?.departmentWise || []).map(d => (
+                    <tr key={d.department} style={{ borderBottom: '1px solid #f1f5f9' }}>
                       <td style={{ padding: '10px', fontWeight: 700 }}>{d.department}</td>
-                      <td style={{ padding: '10px' }}>{d.eligibleSubjects}</td>
-                      <td style={{ padding: '10px', color: '#059669', fontWeight: 700 }}>{d.publishedSubjects}</td>
-                      <td style={{ padding: '10px', color: '#D97706', fontWeight: 700 }}>{d.pendingSubjects}</td>
-                      <td style={{ padding: '10px', color: '#DC2626', fontWeight: 700 }}>{d.redeclarationRequired}</td>
-                      <td style={{ padding: '10px', fontWeight: 700 }}>{d.completionPct}%</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{d.configuredClasses} / {d.totalClasses}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{d.ia1.appeared} / {d.ia1.passed}</td>
+                      <td style={{ padding: '10px', textAlign: 'center', fontWeight: 700, color: '#2563eb' }}>{formatPct(d.ia1.passPercentage)}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{d.ia2.appeared} / {d.ia2.passed}</td>
+                      <td style={{ padding: '10px', textAlign: 'center', fontWeight: 700, color: '#059669' }}>{formatPct(d.ia2.passPercentage)}</td>
+                      <td style={{ padding: '10px', textAlign: 'center', fontWeight: 700 }}>{formatDelta(d.comparison?.passPctDelta)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           )}
-        </div>
+
+          {activeTab === 'years' && (
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+                <thead>
+                  <tr style={{ background: '#f8fafc', textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+                    <th style={{ padding: '10px' }}>Academic Year Group</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>Configured / Total</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>IA1 Appeared / Passed</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>IA1 Pass %</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>IA2 Appeared / Passed</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>IA2 Pass %</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>Delta</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(summary?.yearWise || []).map(y => (
+                    <tr key={y.yearKey} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                      <td style={{ padding: '10px', fontWeight: 700 }}>{y.label}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{y.configuredClasses} / {y.totalClasses}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{y.ia1.appeared} / {y.ia1.passed}</td>
+                      <td style={{ padding: '10px', textAlign: 'center', fontWeight: 700, color: '#2563eb' }}>{formatPct(y.ia1.passPercentage)}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{y.ia2.appeared} / {y.ia2.passed}</td>
+                      <td style={{ padding: '10px', textAlign: 'center', fontWeight: 700, color: '#059669' }}>{formatPct(y.ia2.passPercentage)}</td>
+                      <td style={{ padding: '10px', textAlign: 'center', fontWeight: 700 }}>{formatDelta(y.comparison?.passPctDelta)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {activeTab === 'classes' && (
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
+                <thead>
+                  <tr style={{ background: '#f8fafc', textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+                    <th style={{ padding: '9px' }}>Class / Section</th>
+                    <th style={{ padding: '9px' }}>Department</th>
+                    <th style={{ padding: '9px', textAlign: 'center' }}>Selection Status</th>
+                    <th style={{ padding: '9px', textAlign: 'center' }}>Subjects</th>
+                    <th style={{ padding: '9px', textAlign: 'center' }}>IA1 Pass %</th>
+                    <th style={{ padding: '9px', textAlign: 'center' }}>IA2 Pass %</th>
+                    <th style={{ padding: '9px', textAlign: 'center' }}>Delta</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(summary?.classWise || []).map(c => (
+                    <tr key={c.classId} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                      <td style={{ padding: '9px', fontWeight: 700 }}>{c.className}</td>
+                      <td style={{ padding: '9px' }}>{c.department}</td>
+                      <td style={{ padding: '9px', textAlign: 'center' }}>
+                        {c.selectionStatus === 'SELECTION_PENDING' ? (
+                          <span style={{ padding: '3px 8px', borderRadius: '999px', background: '#fffbeb', color: '#b45309', fontWeight: 700, fontSize: '0.74rem' }}>
+                            Selection Pending
+                          </span>
+                        ) : (
+                          <span style={{ padding: '3px 8px', borderRadius: '999px', background: '#ecfdf5', color: '#047857', fontWeight: 700, fontSize: '0.74rem' }}>
+                            {c.selectionStatus === 'CONFIGURED_EMPTY' ? 'Configured (0)' : 'Configured'}
+                          </span>
+                        )}
+                      </td>
+                      <td style={{ padding: '9px', textAlign: 'center' }}>{c.selectedSubjectCount}</td>
+                      <td style={{ padding: '9px', textAlign: 'center', fontWeight: 700, color: '#2563eb' }}>{formatPct(c.ia1?.passPercentage)}</td>
+                      <td style={{ padding: '9px', textAlign: 'center', fontWeight: 700, color: '#059669' }}>{formatPct(c.ia2?.passPercentage)}</td>
+                      <td style={{ padding: '9px', textAlign: 'center', fontWeight: 700 }}>{formatDelta(c.comparison?.passPctDelta)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {activeTab === 'hodStatus' && (
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+                <thead>
+                  <tr style={{ background: '#f8fafc', textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+                    <th style={{ padding: '10px' }}>Department</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>Total Classes</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>Configured</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>Selection Pending</th>
+                    <th style={{ padding: '10px', textAlign: 'center' }}>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(summary?.hodSelectionStatus || []).map(h => (
+                    <tr key={h.department} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                      <td style={{ padding: '10px', fontWeight: 700 }}>{h.department}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{h.totalClasses}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{h.configuredClasses}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>{h.selectionPendingClasses}</td>
+                      <td style={{ padding: '10px', textAlign: 'center' }}>
+                        {h.status === 'COMPLETED' ? (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '3px 9px', borderRadius: '999px', background: '#ecfdf5', color: '#047857', fontWeight: 700, fontSize: '0.75rem' }}>
+                            <CheckCircle2 size={12} /> Completed
+                          </span>
+                        ) : (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '3px 9px', borderRadius: '999px', background: '#fffbeb', color: '#b45309', fontWeight: 700, fontSize: '0.75rem' }}>
+                            <Clock size={12} /> {h.status === 'PARTIAL' ? 'Partial' : 'Selection Pending'}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
