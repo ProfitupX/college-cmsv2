@@ -463,6 +463,33 @@ router.put('/hod-selection', async (req, res) => {
       return res.status(400).json({ error: 'Valid semester is required.' });
     }
 
+    // Validate semester against the selected class's authoritative semester
+    if (cls.semester !== null && cls.semester !== undefined && resolvedSem !== Number(cls.semester)) {
+      return res.status(400).json({
+        error: `Semester '${resolvedSem}' does not match class '${cls.name}' authoritative semester (${cls.semester}).`
+      });
+    }
+
+    // Validate academicYear against permitted academic-year configuration
+    // (active cycle academicYear, configured academic_years rows, or the class's own academic_year)
+    const permittedAcademicYears = new Set();
+    if (activeCycle.academicYear) permittedAcademicYears.add(String(activeCycle.academicYear).trim());
+    if (cls.academic_year) permittedAcademicYears.add(String(cls.academic_year).trim());
+    try {
+      const [ayRows] = await db.execute('SELECT code FROM academic_years');
+      for (const r of (ayRows || [])) {
+        if (r?.code) permittedAcademicYears.add(String(r.code).trim());
+      }
+    } catch (ayErr) {
+      if (!isMissingTableError(ayErr)) throw ayErr;
+    }
+
+    if (permittedAcademicYears.size > 0 && !permittedAcademicYears.has(resolvedAY)) {
+      return res.status(400).json({
+        error: `Academic year '${resolvedAY}' is not a valid configured academic year for class '${cls.name}'.`
+      });
+    }
+
     const uniqueSubjectIds = Array.from(new Set(selectedSubjectIds.map(id => String(id).trim()).filter(Boolean)));
 
     const [classSubjects] = await db.execute(

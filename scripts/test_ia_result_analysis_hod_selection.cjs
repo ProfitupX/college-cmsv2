@@ -155,6 +155,9 @@ function handleQuery(sql, params = []) {
   if (q.includes('FROM academic_years WHERE is_current = 1')) {
     return [[{ id: 1, code: '2026-2027', is_current: 1 }]];
   }
+  if (q.includes('SELECT code FROM academic_years')) {
+    return [[{ code: '2026-2027' }, { code: '2025-2026' }]];
+  }
   if (q.includes('FROM assessment_cycles WHERE academic_year_id = ?')) {
     return [[
       { id: 1, academic_year_id: 1, name: 'IA 1', cycle_type: 'ODD_INTERNAL_1', status: 'ACTIVE', marks_entry_deadline: null },
@@ -369,6 +372,21 @@ async function run() {
       classId: 'CL_CSE_3', academicYear: '2026-2027', semester: 5, selectedSubjectIds: ['SUB_CSE_SD']
     });
     check(ineligibleSave.status === 400, 'Saving Skill Development subject -> 400 rejected');
+
+    const badSemSave = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', cseHodToken, {
+      classId: 'CL_CSE_3', academicYear: '2026-2027', semester: 3, selectedSubjectIds: ['SUB_CSE_T']
+    });
+    check(badSemSave.status === 400, 'Mismatched semester on PUT /hod-selection -> 400 rejected');
+
+    const badAySave = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', cseHodToken, {
+      classId: 'CL_CSE_3', academicYear: '1999-2000', semester: 5, selectedSubjectIds: ['SUB_CSE_T']
+    });
+    check(badAySave.status === 400, 'Invalid academicYear on PUT /hod-selection -> 400 rejected');
+
+    const histAySave = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', cseHodToken, {
+      classId: 'CL_PG_CSE', academicYear: '2025-2026', semester: 1, selectedSubjectIds: ['SUB_PG_1']
+    });
+    check(histAySave.status === 200, 'Legitimate historical academicYear (2025-2026) allowed -> 200');
 
     // 3. Empty selection vs Selection Pending distinction
     const saveEmptySh = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', shHodToken, {

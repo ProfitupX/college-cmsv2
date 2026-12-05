@@ -3,19 +3,40 @@
  * Real MySQL Integration & Security Validation for feat/ia-result-analysis-hod-selection
  *
  * SAFETY & ISOLATION:
- * - Uses an isolated temporary database `markhub_ia_result_analysis_test` on local MySQL.
- * - Never connects to or modifies the live production database.
- * - Drops the temporary test database cleanly in finally{}.
+ * - Strictly enforces local MySQL hosts ONLY (localhost, 127.0.0.1, ::1) BEFORE connecting.
+ * - Generates a unique per-run temporary database name (never drops pre-existing DBs).
+ * - Drops the temporary database ONLY if this run successfully created it and its name matches
+ *   the strict generated-name pattern.
+ * - Uses DECIMAL(5,2) for session_attendance.internal_exam_mark matching database/seed.sql.
  */
 
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
 
-const TEST_DB = 'markhub_ia_result_analysis_test';
+const ALLOWED_LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+const GENERATED_DB_PATTERN = /^markhub_ia_test_\d+_\d+_[a-z0-9]{6}$/;
+
+function assertLocalDbHost(rawHost) {
+  const host = String(rawHost || '').trim().toLowerCase();
+  if (!ALLOWED_LOCAL_HOSTS.has(host)) {
+    throw new Error(`Unsafe DB_HOST '${rawHost}': MySQL integration test permits only localhost, 127.0.0.1, or ::1.`);
+  }
+  return host;
+}
+
+function generateUniqueTestDbName() {
+  const rand = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
+  return `markhub_ia_test_${Date.now()}_${process.pid}_${rand}`;
+}
+
+function shouldDropTestDatabase({ createdTestDb, dbName }) {
+  return Boolean(createdTestDb === true && typeof dbName === 'string' && GENERATED_DB_PATTERN.test(dbName));
+}
+
 require('../server/node_modules/dotenv').config({ path: path.join(__dirname, '../server/.env') });
 
-process.env.DB_NAME = TEST_DB;
+const TEST_DB = generateUniqueTestDbName();
 process.env.AUTH_SECRET = process.env.AUTH_SECRET || 'markhub_mysql_integration_test_secret_32chars!';
 
 const mysql = require('../server/node_modules/mysql2/promise');
@@ -64,25 +85,56 @@ function requestJson(port, method, reqPath, token, body = null) {
   });
 }
 
+function runSafetyGuardSelfTests() {
+  // Host allowlist tests
+  check(assertLocalDbHost('localhost') === 'localhost', 'Host guard allows localhost');
+  check(assertLocalDbHost('127.0.0.1') === '127.0.0.1', 'Host guard allows 127.0.0.1');
+  check(assertLocalDbHost('::1') === '::1', 'Host guard allows ::1');
+
+  for (const badHost of ['45.195.159.59', 'prod.db.nscet.org', '10.0.0.5', '', null, undefined]) {
+    let threw = false;
+    try {
+      assertLocalDbHost(badHost);
+    } catch {
+      threw = true;
+    }
+    check(threw, `Host guard rejects unsafe host: ${String(badHost)}`);
+  }
+
+  // Cleanup safety tests
+  check(!shouldDropTestDatabase({ createdTestDb: false, dbName: TEST_DB }), 'Cleanup guard refuses drop if setup did not create DB');
+  check(!shouldDropTestDatabase({ createdTestDb: true, dbName: 'markhub_db' }), 'Cleanup guard refuses drop for production DB name');
+  check(!shouldDropTestDatabase({ createdTestDb: true, dbName: 'college_cms' }), 'Cleanup guard refuses drop for college_cms');
+  check(!shouldDropTestDatabase({ createdTestDb: true, dbName: 'markhub_ia_result_analysis_test' }), 'Cleanup guard refuses drop for fixed DB name');
+  check(shouldDropTestDatabase({ createdTestDb: true, dbName: TEST_DB }), 'Cleanup guard allows drop only for created unique test DB');
+}
+
 async function run() {
+  console.log('\n🔒 Running Host & Cleanup Safety Guard Self-Tests\n');
+  runSafetyGuardSelfTests();
+
+  // Abort BEFORE connecting if DB_HOST is not strictly local
+  const safeHost = assertLocalDbHost(process.env.DB_HOST || 'localhost');
+
   const adminConn = await mysql.createConnection({
-    host: process.env.DB_HOST || 'localhost',
+    host: safeHost,
     port: Number(process.env.DB_PORT) || 3306,
     user: process.env.DB_USER,
     password: process.env.DB_PASSWORD,
     multipleStatements: true
   });
 
+  let createdTestDb = false;
   let server;
   let dbPool;
 
   try {
-    console.log(`\n🗄️  Creating isolated MySQL test database: ${TEST_DB}\n`);
-    await adminConn.query(`DROP DATABASE IF EXISTS \`${TEST_DB}\``);
+    console.log(`\n🗄️  Creating isolated unique MySQL test database: ${TEST_DB}\n`);
     await adminConn.query(`CREATE DATABASE \`${TEST_DB}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+    createdTestDb = true;
     await adminConn.query(`USE \`${TEST_DB}\``);
 
-    // 1. Create matching MarkHub core tables
+    // 1. Create matching MarkHub core tables (session_attendance.internal_exam_mark = DECIMAL(5,2) per seed.sql)
     await adminConn.query(`
       CREATE TABLE staffs (
         id varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -177,8 +229,10 @@ async function run() {
         session_id int NOT NULL,
         student_id varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL,
         hours_attended int DEFAULT 0,
+        actual_taken_hours int DEFAULT 0,
         attendance_mark decimal(4,2) DEFAULT 0.00,
-        internal_exam_mark varchar(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+        internal_exam_mark decimal(5,2) DEFAULT NULL,
+        lab_attendance int DEFAULT NULL,
         lab_mark decimal(6,2) DEFAULT NULL,
         PRIMARY KEY (session_id, student_id),
         CONSTRAINT fk_sa_session FOREIGN KEY (session_id) REFERENCES marks_sessions(id) ON DELETE CASCADE,
@@ -218,7 +272,7 @@ async function run() {
     check(tables.length === 2, 'Migration created both selection tables in MySQL');
 
     const [uniques] = await adminConn.query(
-      `SELECT CONSTRAINT_NAME, TABLE_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = ? AND CONSTRAINT_TYPE = 'UNIQUE' AND TABLE_NAME LIKE 'ia_result_analysis_%'`,
+      `SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = ? AND CONSTRAINT_TYPE = 'UNIQUE' AND TABLE_NAME LIKE 'ia_result_analysis_%'`,
       [TEST_DB]
     );
     check(
@@ -233,7 +287,7 @@ async function run() {
     );
     check(fks.length === 3 && fks.every(f => f.DELETE_RULE === 'CASCADE'), 'All 3 foreign keys exist with ON DELETE CASCADE');
 
-    // 4. Seed synthetic MySQL records
+    // 4. Seed synthetic MySQL records using real DECIMAL(5,2) representation (NULL = Not Entered, numeric = score)
     const { generateAuthToken, computePasswordFingerprint } = await import('../server/routes/auth.js');
     const PWD = 'MySqlTest#2026';
     const PWF = computePasswordFingerprint(PWD);
@@ -255,7 +309,7 @@ async function run() {
        ('FORMER_HOD', 'Computer Science and Engineering', 0, 'ended', DATE_SUB(NOW(), INTERVAL 30 DAY), DATE_SUB(NOW(), INTERVAL 5 DAY))`
     );
 
-    await adminConn.query(`INSERT INTO academic_years (id, code, is_current) VALUES (1, '2026-2027', 1)`);
+    await adminConn.query(`INSERT INTO academic_years (id, code, is_current) VALUES (1, '2026-2027', 1), (2, '2025-2026', 0)`);
     await adminConn.query(`INSERT INTO assessment_cycles (academic_year_id, name, cycle_type, status) VALUES (1, 'IA1', 'ODD_INTERNAL_1', 'ACTIVE'), (1, 'IA2', 'ODD_INTERNAL_2', 'PLANNED')`);
 
     await adminConn.query(`
@@ -274,17 +328,15 @@ async function run() {
       ('SUB_CAS_1', 'CS3599', 'Cascade Subject', 'Theory', 'Computer Science and Engineering', 5, 'CL_CSE_3_B')
     `);
 
-    // 9 students in CL_CSE_3 to cover all mark scenarios:
-    // ST1=75 (PASS), ST2=50 (PASS), ST3=49.99 (FAIL), ST4=0 (FAIL), ST5='AB' (ABSENT), ST6='A' (ABSENT), ST7=NULL (NOT ENTERED), ST8='' (NOT ENTERED), ST9=missing row (NOT ENTERED)
+    // 7 students in CL_CSE_3 covering DECIMAL(5,2) values:
+    // ST1=75.00 (PASS), ST2=50.00 (PASS), ST3=49.99 (FAIL), ST4=0.00 (FAIL), ST5=NULL (NOT ENTERED), ST6=NULL (NOT ENTERED), ST7=missing row (NOT ENTERED)
     await adminConn.query(`
       INSERT INTO students (id, name, class_id) VALUES
       ('ST1','S1','CL_CSE_3'),('ST2','S2','CL_CSE_3'),('ST3','S3','CL_CSE_3'),
       ('ST4','S4','CL_CSE_3'),('ST5','S5','CL_CSE_3'),('ST6','S6','CL_CSE_3'),
-      ('ST7','S7','CL_CSE_3'),('ST8','S8','CL_CSE_3'),('ST9','S9','CL_CSE_3')
+      ('ST7','S7','CL_CSE_3')
     `);
 
-    // IA1 sessions for BOTH SUB_CSE_T and SUB_CSE_TCL
-    // IA2 session ONLY for SUB_CSE_T (SUB_CSE_TCL intentionally missing -> Session Not Created = 9 slots)
     await adminConn.query(`
       INSERT INTO marks_sessions (id, subject_id, class_id, staff_id, session_label) VALUES
       (1, 'SUB_CSE_T', 'CL_CSE_3', 'FAC_CI', 'internal1'),
@@ -292,35 +344,28 @@ async function run() {
       (3, 'SUB_CSE_T', 'CL_CSE_3', 'FAC_CI', 'internal2')
     `);
 
-    // Give failing/absent/not-entered students 5.00 attendance_mark, 100.00 lab_mark, and 100.00 activity marks to verify decoupling!
     await adminConn.query(`
       INSERT INTO session_attendance (session_id, student_id, attendance_mark, internal_exam_mark, lab_mark) VALUES
-      (1, 'ST1', 0.00, '75', 0.00),
-      (1, 'ST2', 0.00, '50', 0.00),
-      (1, 'ST3', 5.00, '49.99', 100.00),
-      (1, 'ST4', 5.00, '0', 100.00),
-      (1, 'ST5', 5.00, 'AB', 100.00),
-      (1, 'ST6', 5.00, 'A', 100.00),
-      (1, 'ST7', 5.00, NULL, 100.00),
-      (1, 'ST8', 5.00, '', 100.00),
+      (1, 'ST1', 0.00, 75.00, 0.00),
+      (1, 'ST2', 0.00, 50.00, 0.00),
+      (1, 'ST3', 5.00, 49.99, 100.00),
+      (1, 'ST4', 5.00, 0.00, 100.00),
+      (1, 'ST5', 5.00, NULL, 100.00),
+      (1, 'ST6', 5.00, NULL, 100.00),
 
-      (2, 'ST1', 0.00, '80', 0.00),
-      (2, 'ST2', 0.00, '60', 0.00),
-      (2, 'ST3', 0.00, '55', 0.00),
-      (2, 'ST4', 5.00, '20', 100.00),
-      (2, 'ST5', 5.00, '40', 100.00),
-      (2, 'ST6', 5.00, 'AB', 100.00),
-      (2, 'ST7', 5.00, NULL, 100.00),
-      (2, 'ST8', 5.00, '', 100.00),
+      (2, 'ST1', 0.00, 80.00, 0.00),
+      (2, 'ST2', 0.00, 60.00, 0.00),
+      (2, 'ST3', 0.00, 55.00, 0.00),
+      (2, 'ST4', 5.00, 20.00, 100.00),
+      (2, 'ST5', 5.00, 40.00, 100.00),
+      (2, 'ST6', 5.00, NULL, 100.00),
 
-      (3, 'ST1', 0.00, '90', 0.00),
-      (3, 'ST2', 0.00, '50', 0.00),
-      (3, 'ST3', 5.00, '49.99', 100.00),
-      (3, 'ST4', 5.00, '0', 100.00),
-      (3, 'ST5', 5.00, 'AB', 100.00),
-      (3, 'ST6', 5.00, 'A', 100.00),
-      (3, 'ST7', 5.00, NULL, 100.00),
-      (3, 'ST8', 5.00, '', 100.00)
+      (3, 'ST1', 0.00, 90.00, 0.00),
+      (3, 'ST2', 0.00, 50.00, 0.00),
+      (3, 'ST3', 5.00, 49.99, 100.00),
+      (3, 'ST4', 5.00, 0.00, 100.00),
+      (3, 'ST5', 5.00, NULL, 100.00),
+      (3, 'ST6', 5.00, NULL, 100.00)
     `);
     await adminConn.query(`INSERT INTO assessment_components (id, session_id, label, max_marks) VALUES (1, 1, 'Assignment', 100.00)`);
     await adminConn.query(`INSERT INTO marks (session_id, component_id, student_id, marks_obtained) VALUES (1, 1, 'ST3', 100.00), (1, 1, 'ST4', 100.00)`);
@@ -328,7 +373,7 @@ async function run() {
     // 5. Boot real Express app against real MySQL pool pointed strictly at TEST_DB
     dbPool = (await import('../server/db.js')).default;
     const testPool = mysql.createPool({
-      host: process.env.DB_HOST || 'localhost',
+      host: safeHost,
       port: Number(process.env.DB_PORT) || 3306,
       user: process.env.DB_USER,
       password: process.env.DB_PASSWORD,
@@ -345,6 +390,7 @@ async function run() {
       await origEnd();
     };
     const resultAnalysisRoutes = (await import('../server/routes/resultAnalysis.js')).default;
+
     const app = express();
     app.use(express.json());
     app.use('/api/result-analysis', resultAnalysisRoutes);
@@ -360,25 +406,33 @@ async function run() {
     const formerTok = generateAuthToken({ id: 'FORMER_HOD', role: 'hod', department: 'Computer Science and Engineering', pwf: PWF });
     const ciTok = generateAuthToken({ id: 'FAC_CI', role: 'faculty', department: 'Computer Science and Engineering', pwf: PWF });
 
-    // 6. Test saving, updating, and empty selection against real MySQL
+    // 6. Test saving, updating, cascade delete, and empty selection against real MySQL
     const cascadeSave = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', cseHodTok, {
       classId: 'CL_CSE_3_B', academicYear: '2026-2027', semester: 5, selectedSubjectIds: ['SUB_CAS_1']
     });
-    check(cascadeSave.status === 200, 'Saved selection on CL_CSE_3_B in MySQL', `${cascadeSave.status} ${JSON.stringify(cascadeSave.body)}`);
+    check(cascadeSave.status === 200, 'Saved selection on CL_CSE_3_B in MySQL');
 
-    // Test ON DELETE CASCADE
     const [preHeaders] = await adminConn.query(`SELECT id FROM ia_result_analysis_selection_headers WHERE class_id = 'CL_CSE_3_B'`);
     await adminConn.query(`DELETE FROM classes WHERE id = 'CL_CSE_3_B'`);
     const [remHeaders] = await adminConn.query(`SELECT id FROM ia_result_analysis_selection_headers WHERE class_id = 'CL_CSE_3_B'`);
     check(preHeaders.length === 1 && remHeaders.length === 0, 'Deleting class cascades to ia_result_analysis_selection_headers & subjects');
 
-    // Save empty selection for CL_SH_1
+    // Validation: invalid semester & invalid academicYear rejected with 400
+    const badSem = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', cseHodTok, {
+      classId: 'CL_CSE_3', academicYear: '2026-2027', semester: 3, selectedSubjectIds: ['SUB_CSE_T']
+    });
+    check(badSem.status === 400, 'PUT /hod-selection rejects mismatched semester (400)');
+
+    const badAy = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', cseHodTok, {
+      classId: 'CL_CSE_3', academicYear: '1999-2000', semester: 5, selectedSubjectIds: ['SUB_CSE_T']
+    });
+    check(badAy.status === 400, 'PUT /hod-selection rejects unconfigured academicYear (400)');
+
     const emptySave = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', shHodTok, {
       classId: 'CL_SH_1', academicYear: '2026-2027', semester: 1, selectedSubjectIds: []
     });
     check(emptySave.status === 200 && emptySave.body.selectionStatus === 'CONFIGURED', 'Empty selection saved to MySQL as CONFIGURED');
 
-    // Save then update selection for CL_CSE_3
     const initSave = await requestJson(port, 'PUT', '/api/result-analysis/hod-selection', cseHodTok, {
       classId: 'CL_CSE_3', academicYear: '2026-2027', semester: 5, selectedSubjectIds: ['SUB_CSE_T']
     });
@@ -397,7 +451,7 @@ async function run() {
     check((await requestJson(port, 'GET', '/api/result-analysis/class-incharge-summary?classId=CL_ECE_2', ciTok)).status === 403,
       'Class Incharge cannot access another class (403) against real MySQL');
 
-    // 8. Verify IA1 & IA2 numbers and Principal/HOD/CI consistency against real MySQL
+    // 8. Verify IA1 & IA2 numbers and Principal/HOD/CI consistency against real MySQL DECIMAL(5,2)
     const prinRes = await requestJson(port, 'GET', '/api/result-analysis/principal-summary', prinTok);
     const hodRes = await requestJson(port, 'GET', '/api/result-analysis/hod-summary', cseHodTok);
     const ciRes = await requestJson(port, 'GET', '/api/result-analysis/class-incharge-summary', ciTok);
@@ -406,26 +460,26 @@ async function run() {
     const hCse = hodRes.body.classWise.find(c => c.classId === 'CL_CSE_3');
     const cCse = ciRes.body.classWise.find(c => c.classId === 'CL_CSE_3');
 
-    // IA1 expected across 2 subjects * 9 students = 18 slots:
-    // Session 1: Passed=2 (75,50), Failed=2 (49.99,0), Absent=2 (AB,A), NotEntered=3 (NULL,'',missing)
-    // Session 2: Passed=3 (80,60,55), Failed=2 (20,40), Absent=1 (AB), NotEntered=3 (NULL,'',missing)
-    // Total IA1: Passed=5, Failed=4, Appeared=9, Absent=3, NotEntered=6, SessionNotCreated=0 -> Pass%=5/9*100=55.56
+    // IA1 expected across 2 subjects * 7 students = 14 records:
+    // Session 1: Passed=2 (75,50), Failed=2 (49.99,0), NotEntered=3 (NULL, NULL, missing)
+    // Session 2: Passed=3 (80,60,55), Failed=2 (20,40), NotEntered=2 (NULL, missing)
+    // Total IA1: Passed=5, Failed=4, Appeared=9, Absent=0, NotEntered=5, SessionNotCreated=0 -> Pass%=55.56
     check(
       pCse.ia1.passed === 5 && pCse.ia1.failed === 4 && pCse.ia1.appeared === 9 &&
-      pCse.ia1.absent === 3 && pCse.ia1.notEntered === 6 && pCse.ia1.sessionNotCreated === 0 &&
+      pCse.ia1.absent === 0 && pCse.ia1.notEntered === 5 && pCse.ia1.sessionNotCreated === 0 &&
       pCse.ia1.passPercentage === 55.56,
-      `MySQL IA1 exact edge-case totals (5/4/9, Abs=3, NE=6, SNC=0, Pass%=55.56)`
+      'MySQL DECIMAL(5,2) IA1 exact totals (5/4/9, Abs=0, NE=5, SNC=0, Pass%=55.56)'
     );
 
-    // IA2 expected across same 2 subjects * 9 students = 18 slots:
-    // Session 3 (SUB_CSE_T): Passed=2 (90,50), Failed=2 (49.99,0), Absent=2 (AB,A), NotEntered=3 (NULL,'',missing)
-    // SUB_CSE_TCL missing session: SessionNotCreated=9
-    // Total IA2: Passed=2, Failed=2, Appeared=4, Absent=2, NotEntered=3, SessionNotCreated=9 -> Pass%=2/4*100=50
+    // IA2 expected across same 2 subjects * 7 students = 14 records:
+    // Session 3 (SUB_CSE_T): Passed=2 (90,50), Failed=2 (49.99,0), NotEntered=3 (NULL, NULL, missing)
+    // SUB_CSE_TCL missing session: SessionNotCreated=7
+    // Total IA2: Passed=2, Failed=2, Appeared=4, Absent=0, NotEntered=3, SessionNotCreated=7 -> Pass%=50
     check(
       pCse.ia2.passed === 2 && pCse.ia2.failed === 2 && pCse.ia2.appeared === 4 &&
-      pCse.ia2.absent === 2 && pCse.ia2.notEntered === 3 && pCse.ia2.sessionNotCreated === 9 &&
+      pCse.ia2.absent === 0 && pCse.ia2.notEntered === 3 && pCse.ia2.sessionNotCreated === 7 &&
       pCse.ia2.passPercentage === 50,
-      `MySQL IA2 exact edge-case totals (2/2/4, Abs=2, NE=3, SNC=9, Pass%=50)`
+      'MySQL DECIMAL(5,2) IA2 exact totals (2/2/4, Abs=0, NE=3, SNC=7, Pass%=50)'
     );
 
     check(
@@ -442,10 +496,12 @@ async function run() {
     if (dbPool && typeof dbPool.end === 'function') {
       try { await dbPool.end(); } catch (_) { /* ignore */ }
     }
-    try {
-      await adminConn.query(`DROP DATABASE IF EXISTS \`${TEST_DB}\``);
-      console.log(`🧹 Dropped isolated test database: ${TEST_DB}`);
-    } catch (_) { /* ignore */ }
+    if (shouldDropTestDatabase({ createdTestDb, dbName: TEST_DB })) {
+      try {
+        await adminConn.query(`DROP DATABASE \`${TEST_DB}\``);
+        console.log(`🧹 Dropped isolated test database: ${TEST_DB}`);
+      } catch (_) { /* ignore */ }
+    }
     await adminConn.end();
   }
 
